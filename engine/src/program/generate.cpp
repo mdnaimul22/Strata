@@ -31445,8 +31445,13 @@ int main(int argc, char** argv) {
                 }();
                 const bool pr_on = piped && pr_piece > 0;
                 auto piece_now = [&]() -> int64_t {
+                    static const bool lm_idle_batch = [] {
+                        const char* v = ::strata::program::RuntimeConfig::value("STRATA_PREFILL_LAYER_MAJOR");
+                        return v != nullptr && std::atoi(v) != 0;
+                    }();
                     return pr_on ? strata::program::piped_read_piece(pr_piece, C)
-                                 : strata::program::batch_read_piece(o.batch > 0, piped, !stages.empty(), batch_on(), C,
+                                 : strata::program::batch_read_piece(o.batch > 0, piped,
+                                                                     !stages.empty() || lm_idle_batch, batch_on(), C,
                                                                      yield_chunks);
                 };
                 // the slots decode through the pipeline for budget_ms, drained before the next read
