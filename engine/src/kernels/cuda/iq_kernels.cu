@@ -1,3 +1,4 @@
+#include "strata/core/wide_dispatch.hpp"
 // src/kernels/cuda/iq_kernels.cu - see include/strata/kernels/iq_kernels.hpp.
 //
 // The dot products (vec_dot_*_q8_1), the dequantizers and the q8_1 quantizer are transcribed from llama.cpp
@@ -9122,7 +9123,9 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
                                const void* sh_gate, const void* sh_up, const void* sh_down, void* sh_hq, float* sh_out,
                                int sh_ntok, void* stream) {
 #if defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
-    const int max_sh_ntok = kqp_sh9_active() ? 16 : 8;
+    const bool wider = sh_ntok > 8 && strata::core::wide_dispatch() &&
+        strata::core::wide_aligned(x_q8_1, scratch, out, sh_gate, sh_up, sh_down, sh_hq, sh_out);
+    const int max_sh_ntok = wider ? 24 : (kqp_sh9_active() ? 16 : 8);
     if (!native_expert_sh9_supported(L.gu_type, L.d_type, L.n_embd, L.n_ff) || L.had_block != 0 || L.tail_off != 0 ||
         nib_layout(L) || cap_groups <= 0 || cap_entries <= 0 || sh_ntok < 1 || sh_ntok > max_sh_ntok ||
         !sh_gate || !sh_up || !sh_down || !sh_hq || !sh_out)

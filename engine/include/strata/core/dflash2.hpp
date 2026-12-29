@@ -62,6 +62,9 @@ public:
     /// drafter would gather; bind then uses them instead of a second copy (about 213 MiB on Flash-Next) and checks the vocabulary against the file.
     struct SharedHead { const uint8_t* rows = nullptr; const int32_t* vocab_dev = nullptr; const std::vector<int32_t>* vocab_host = nullptr; int64_t n = 0; int type = -1; };
     void share_head(const SharedHead& s) { shared_ = s; }
+    static bool indexed_head_usable(int head_type, int ndraft, int64_t rows);
+    static int64_t context_limit();
+    void enable_indexed_head(bool on) { allow_index_ = on; }
     bool head_shared() const { return dhead_shared_; }
     /// Tests: an embedding callback and a head given as raw rows of `head_type` (a native_mmvq type).
     using EmbedFn = std::function<void(const int32_t* tokens_dev, int n, float* out, cudaStream_t)>;
@@ -243,7 +246,8 @@ public:
     /// Populate `plan` from the most recent draft() / draft_finish() when tree_mode() is enabled.
     void last_tree(strata::spec::TreePlan& plan) const;
     /// R9700 Phase-2: enable zero-retrain Bayes-optimal T<=16 Tree16 selection inside the draft graph.
-    void set_tree16_mode(bool on, bool tail_sink = true);
+    void set_tree16_mode(bool on, bool tail_sink = true, bool narrow = false);
+    bool narrow_tree() const { return narrow_tree_; }
     bool tree16_mode() const { return tree16_mode_; }
     /// Populate `plan` (T<=16) from the most recent draft() / draft_block_only() when tree16_mode() is enabled.
     void last_tree16(strata::spec::TreePlan16& plan) const;
@@ -308,6 +312,10 @@ private:
     const GreenPartition* green_ = nullptr;
     cudaStream_t cs_ = nullptr;
     std::vector<Tensor> tensors_;
+    // The pack owner also owns these allocations. Slot clones borrow the descriptors.
+    uint8_t* host_books_ = nullptr;
+    uint8_t* hot_books_ = nullptr;
+    kernels::Df2Book pred_book_, succ_book_;
     uint8_t* blob_ = nullptr;
     bool blob_shared_ = false;      ///< blob_ (and the bound head) belong to the parent drafter (clone_for_slot)
     float* landing_ = nullptr;
@@ -338,6 +346,16 @@ private:
     int32_t* dvocab_ = nullptr;
     uint8_t* dhead_ = nullptr;      ///< the draft vocabulary's head rows (owned), or null with head_w_ the whole head
     SharedHead shared_;             ///< offered by the MTP drafter (DF-05)
+    bool allow_index_ = false, head_indexed_ = false;
+    int64_t ctx_base_ = 0, ctx_cap_ = 0, ctx_used_ = 0;
+    bool ctx_needs_clear_ = false, ctx_error_ = false;
+    std::vector<uint8_t> in_vocab_;
+    std::vector<int32_t> ctx_vocab_pend_;
+    int32_t* h_ctx_ids_ = nullptr;
+    void ctx_reset();
+    void ctx_note(int32_t tok);
+    void ctx_update_request(const int32_t* ids, int64_t n, int64_t resume);
+    bool ctx_flush(cudaStream_t cs, std::string& err);
     bool dhead_shared_ = false;     ///< dhead_ / dvocab_ are the MTP drafter's, not freed here
     bool bound_ = false;
 
@@ -410,6 +428,7 @@ private:
     int ndraft_ = kDrafts;
     bool tree_mode_ = false;
     bool tree16_mode_ = false;
+    bool narrow_tree_ = false;
     bool tree_sink_ = true;          ///< drafts a window can use (set_max_drafts)
     int64_t have_ctx_ = 0;
     // ---- ring log (see begin_request)

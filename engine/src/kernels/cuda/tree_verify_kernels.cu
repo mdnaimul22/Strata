@@ -8,7 +8,6 @@
 #include "strata/kernels/pdl.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/geometry.hpp"
-#define STRATA_Q81_FASTMATH_DIV 1
 #include "strata/kernels/q8_1_finite.hpp"
 
 #include <cuda_fp16.h>
@@ -26,7 +25,6 @@ namespace {
 constexpr int S = 128;
 static_assert(S == strata::core::kCompiledGeometry.ssm_state_size,
               "tree_verify_kernels is compiled for core/geometry.hpp");
-constexpr int kDf2TopK = 16;
 constexpr int kKvQ8Group = 64;
 
 void check(const char* what) {
@@ -181,7 +179,7 @@ __global__ void __launch_bounds__(32) df2_logits_tail_sink_fin_kernel(
 template <bool Q4>
 __global__ void __launch_bounds__(256) df2_select_tree_kernel(
     const float* __restrict__ hp, const float* __restrict__ unary, const int32_t* __restrict__ tok,
-    const uint16_t* __restrict__ pred_cb, const uint16_t* __restrict__ succ_cb, int rank, int rows,
+    Df2Book pred_cb, Df2Book succ_cb, int rank, int rows,
     const int32_t* __restrict__ anchor_tok, int32_t* __restrict__ out_tok, int32_t* __restrict__ out_parent,
     int32_t* __restrict__ out_depth, uint32_t* __restrict__ out_anc, float* __restrict__ out_reach,
     int32_t* __restrict__ flat_tok, float* __restrict__ flat_prob,
@@ -255,21 +253,21 @@ __global__ void __launch_bounds__(256) df2_select_tree_kernel(
             const int d = cur_depth;
             const int prev = cur_prev;
             if constexpr (Q4) {
-                vp[tid] = q4row_at(reinterpret_cast<const uint8_t*>(pred_cb) + (size_t) prev * (rank / 32 * 18), tid) *
+                vp[tid] = q4row_at(reinterpret_cast<const uint8_t*>(pred_cb.base) + (size_t) prev * (rank / 32 * 18), tid) *
                           hp[(size_t) d * rank + tid];
             } else {
-                vp[tid] = bf16_to_f32(pred_cb[(size_t) prev * rank + tid]) * hp[(size_t) d * rank + tid];
+                vp[tid] = bf16_to_f32(selector_row(pred_cb, prev, rank)[tid]) * hp[(size_t) d * rank + tid];
             }
             __syncthreads();
             for (int j = w * 2; j < w * 2 + 2; ++j) {
                 const int t = tok[d * kDf2TopK + j];
                 float acc = 0.0f;
                 if constexpr (Q4) {
-                    const uint8_t* row = reinterpret_cast<const uint8_t*>(succ_cb) + (size_t) t * (rank / 32 * 18);
+                    const uint8_t* row = reinterpret_cast<const uint8_t*>(succ_cb.base) + (size_t) t * (rank / 32 * 18);
 #pragma unroll
                     for (int e = 0; e < 8; ++e) acc = fmaf(q4row_at(row, lane * 8 + e), vp[lane * 8 + e], acc);
                 } else {
-                    const uint4 raw = *reinterpret_cast<const uint4*>(succ_cb + (size_t) t * rank + lane * 8);
+                    const uint4 raw = *reinterpret_cast<const uint4*>(selector_row(succ_cb, t, rank) + lane * 8);
                     const uint32_t u4[4] = {raw.x, raw.y, raw.z, raw.w};
 #pragma unroll
                     for (int e = 0; e < 4; ++e) {
@@ -999,7 +997,7 @@ void df2_logits_tail_sink(const float* logits, int n_vocab, const float* topval,
 }
 
 void df2_select_tree(const float* hp, const float* unary, const int32_t* tok,
-                     const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
+                     Df2Book pred_cb, Df2Book succ_cb, int rank, int rows,
                      const int32_t* anchor_tok, int32_t* out_tok, int32_t* out_parent,
                      int32_t* out_depth, uint32_t* out_anc, float* out_reach,
                      int32_t* flat_tok, float* flat_prob, void* stream, bool cb_q4,

@@ -1315,6 +1315,29 @@ struct SmallTraits<Q80Block, 8> {
     }
 };
 
+#if !defined(__HIPCC__)
+// Each 8-byte payload can start at offset 0/2/4/6 in its aligned
+// pair. Round within the enclosing matrix only, never read a tail guard.
+// Inherit SmallTraits' two unrolled signed DP4As and exact scale order.
+struct AlignedQ8Pair : SmallTraits<Q80Block, 8> {
+    __device__ static __forceinline__ W load(const Block* __restrict__ w, int iqs) {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(w->qs) + 4 * iqs;
+        const unsigned off = addr & 7u;
+        const auto* base = reinterpret_cast<const uint2*>(addr & ~uintptr_t(7));
+        const uint2 lo = __ldg(base);
+        const uint2 hi = __ldg(base + (off != 0));
+        const unsigned a = (off & 4) ? lo.y : lo.x;
+        const unsigned b = (off & 4) ? hi.x : lo.y;
+        const unsigned c = (off & 4) ? hi.y : hi.x;
+        W r;
+        r.v[0] = __funnelshift_r(a, b, (off & 2) * 8);
+        r.v[1] = __funnelshift_r(b, c, (off & 2) * 8);
+        r.d0 = w->d;
+        return r;
+    }
+};
+#endif
+
 template<>
 struct SmallTraits<IQ4NLBlock, 4> {
     using Block = IQ4NLBlock;
@@ -2014,6 +2037,15 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     }
     constexpr int ROWS = 2;
     const dim3 grid(grid_pad(unsigned((std::size_t(n_out) + ROWS - 1) / ROWS), WARP * WARPS));
+#if !defined(__HIPCC__)
+    if constexpr ((NCOLS == 2 || NCOLS == 3) && std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
+        if (dev_class() == 2 && !s26_tsum_on() && (reinterpret_cast<uintptr_t>(weights) & 7u) == 0 && n_in % 128 == 0) {
+            launch_pdl(native_mmvq_multi_kernel<AlignedQ8Pair, NCOLS, WARPS, ROWS, false, false>,
+                       grid, threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
+            return;
+        }
+    }
+#endif
     if (s26_tsum_on())
         launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, true, false>,
             grid, threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
@@ -3312,10 +3344,11 @@ struct IlQ6K {
 // STRATA_MMVQ_IL_PF=1: hoisted group loads (4 blocks a SM); =3: + P2's exact integer forms (the traits' applyr<FAST>);
 // =4: as 3 at 5 blocks a SM; =2 / =5: as 3 / 4 with the ring (DB 2: a section's registers reloaded with the next group's
 // blocks right after its dots); unset / 0: the kernel below.
-template <typename I, int NC, int R, int DB, int MINB, bool FAST>
+template <typename I, int NC, int R, int DB, int MINB, bool FAST, bool INDEXED = false>
 __launch_bounds__(4 * WARP, MINB)
 __global__ void native_mmvq_il_pf_kernel(const typename I::F::Block* __restrict__ w, const int* __restrict__ xq,
-                                         const float* __restrict__ xd, float* __restrict__ y, int n_in, int n_out) {
+                                         const float* __restrict__ xd, float* __restrict__ y, int n_in, int n_out,
+                                         const int32_t* __restrict__ row_map = nullptr) {
     using F = typename I::F;
     using WR = typename I::WR;
     constexpr int SUB = WARP / F::T;   // weight blocks a chunk covers
@@ -3328,9 +3361,15 @@ __global__ void native_mmvq_il_pf_kernel(const typename I::F::Block* __restrict_
     const int nm = (bpr + SUB - 1) / SUB;
     for (int grp = int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5); grp * R < n_out; grp += int(gridDim.x) * 4) {
         const int row0 = grp * R;
+        int src_row[R];
         typename I::RP wr[R];
 #pragma unroll
-        for (int i = 0; i < R; ++i) wr[i] = I::rowptrs(w + std::size_t(min(row0 + i, n_out - 1)) * bpr, kqs);   // a partial last group recomputes its last row
+        for (int i = 0; i < R; ++i) {
+            const int r = min(row0 + i, n_out - 1);
+            const int sr = INDEXED ? row_map[r] : r;
+            src_row[i] = sr;
+            wr[i] = I::rowptrs(w + std::size_t(INDEXED ? (sr >= 0 ? sr : 0) : r) * bpr, kqs);   // a partial last group recomputes its last row
+        }
         float acc[4][R][NC];
 #pragma unroll
         for (int v = 0; v < 4; ++v)
@@ -3454,17 +3493,19 @@ __global__ void native_mmvq_il_pf_kernel(const typename I::F::Block* __restrict_
                 s += acc[2][i][c];
                 s += acc[3][i][c];
                 s = warp_sum(s);
-                if (lane == 0 && row0 + i < n_out) y[std::size_t(c) * n_out + row0 + i] = s;
+                if (lane == 0 && row0 + i < n_out)
+                    y[std::size_t(c) * n_out + row0 + i] = (INDEXED && src_row[i] < 0) ? 0.0f : s;
             }
     }
 }
 
 // NOUT < NC (BW-NEXT, STRATA_IL_PAD): the kernel of NC columns computes a column that is not wanted and stores only the first NOUT; each column's value is
 // its own sum, so the stored ones are bitwise those of the NOUT-column kernel.  5 columns of IQ4_XS run as 6 (the 5-column instantiation is 15-40% slower).
-template <typename I, int NC, int R, int NOUT = NC>
+template <typename I, int NC, int R, int NOUT = NC, bool INDEXED = false>
 __launch_bounds__(4 * WARP)
 __global__ void native_mmvq_il_kernel(const typename I::F::Block* __restrict__ w, const int* __restrict__ xq,
-                                      const float* __restrict__ xd, float* __restrict__ y, int n_in, int n_out) {
+                                      const float* __restrict__ xd, float* __restrict__ y, int n_in, int n_out,
+                                      const int32_t* __restrict__ row_map = nullptr) {
     using F = typename I::F;
     constexpr int SUB = WARP / F::T;   // weight blocks a chunk covers
     const int lane = int(threadIdx.x) & (WARP - 1);
@@ -3476,6 +3517,11 @@ __global__ void native_mmvq_il_kernel(const typename I::F::Block* __restrict__ w
     // instances fewer registers (the fork measured Q6_K's at 3 columns 10-50% slower).
     for (int grp = int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5); grp * R < n_out; grp += int(gridDim.x) * 4) {
         const int row0 = grp * R;
+        int src_row[R];
+        if constexpr (INDEXED) {
+#pragma unroll
+            for (int i = 0; i < R; ++i) src_row[i] = row_map[min(row0 + i, n_out - 1)];
+        }
         float acc[4][R][NC];
 #pragma unroll
         for (int v = 0; v < 4; ++v)
@@ -3490,7 +3536,7 @@ __global__ void native_mmvq_il_kernel(const typename I::F::Block* __restrict__ w
                 if (kbx < bpr) {
 #pragma unroll
                     for (int i = 0; i < R; ++i) {
-                        const int row = min(row0 + i, n_out - 1);   // a partial last group recomputes its last row
+                        const int row = INDEXED ? (src_row[i] >= 0 ? src_row[i] : 0) : min(row0 + i, n_out - 1);   // a partial last group recomputes its last row
                         const typename F::W wv = F::load(w + std::size_t(row) * bpr + kbx, kqs);
                         float o[NC];
                         I::template apply<NC>(wv, x, kbx * F::KBY, kqs, o);
@@ -3509,7 +3555,8 @@ __global__ void native_mmvq_il_kernel(const typename I::F::Block* __restrict__ w
                 s += acc[2][i][c];
                 s += acc[3][i][c];
                 s = warp_sum(s);
-                if (c < NOUT && lane == 0 && row0 + i < n_out) y[std::size_t(c) * n_out + row0 + i] = s;
+                if (c < NOUT && lane == 0 && row0 + i < n_out)
+                    y[std::size_t(c) * n_out + row0 + i] = (INDEXED && src_row[i] < 0) ? 0.0f : s;
             }
     }
 }
@@ -3542,20 +3589,20 @@ int il_pf_for(int type, int ncols, int n_out, int* rows) {
     return t >> 4;
 }
 // one (type, columns, rows) launch: today's kernel, or the variant il_pf_for names for a type that has them
-template <typename I, int NC, int R, int NOUT = NC>
+template <typename I, int NC, int R, int NOUT = NC, bool INDEXED = false>
 void launch_il_one(unsigned blocks, const typename I::F::Block* w, const int* xq, const float* xd, float* y, int n_in, int n_out,
-                   cudaStream_t s, int pf) {
+                   cudaStream_t s, int pf, const int32_t* row_map = nullptr) {
     if constexpr (I::HAS_PF && NOUT == NC) {
         switch (pf) {
-        case 6: native_mmvq_il_pf_kernel<I, NC, R, 0, 4, false><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); return;
-        case 2: native_mmvq_il_pf_kernel<I, NC, R, 2, 4, true><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); return;
-        case 3: native_mmvq_il_pf_kernel<I, NC, R, 0, 4, true><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); return;
-        case 4: native_mmvq_il_pf_kernel<I, NC, R, 0, 5, true><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); return;
-        case 5: native_mmvq_il_pf_kernel<I, NC, R, 2, 5, true><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); return;
+        case 6: native_mmvq_il_pf_kernel<I, NC, R, 0, 4, false, INDEXED><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out, row_map); return;
+        case 2: native_mmvq_il_pf_kernel<I, NC, R, 2, 4, true, INDEXED><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out, row_map); return;
+        case 3: native_mmvq_il_pf_kernel<I, NC, R, 0, 4, true, INDEXED><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out, row_map); return;
+        case 4: native_mmvq_il_pf_kernel<I, NC, R, 0, 5, true, INDEXED><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out, row_map); return;
+        case 5: native_mmvq_il_pf_kernel<I, NC, R, 2, 5, true, INDEXED><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out, row_map); return;
         default: break;
         }
     }
-    native_mmvq_il_kernel<I, NC, R, NOUT><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out);
+    native_mmvq_il_kernel<I, NC, R, NOUT, INDEXED><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out, row_map);
 }
 
 // STRATA_IL_PAD (bit 0: IQ4_XS 5 columns as 6; default on, 0 off): bitwise, see native_mmvq_il_kernel
@@ -3564,47 +3611,49 @@ int il_pad() {
     return v;
 }
 
-template <typename I, int R>
-void launch_il(const void* weights, const void* x_il, float* y, int n_in, int n_out, int ncols, cudaStream_t s, int pf) {
+template <typename I, int R, bool INDEXED = false>
+void launch_il(const void* weights, const void* x_il, float* y, int n_in, int n_out, int ncols, cudaStream_t s, int pf,
+               const int32_t* row_map = nullptr) {
     const auto* w = static_cast<const typename I::F::Block*>(weights);
     const unsigned blocks = unsigned(((n_out + R - 1) / R + 3) / 4);
     if (ncols == 1) {   // 143-dense: one column reads the plain q8_1 blocks (x_il is then the caller's x_q8_1)
-        launch_il_one<I, 1, R>(blocks, w, static_cast<const int*>(x_il), nullptr, y, n_in, n_out, s, pf);
+        launch_il_one<I, 1, R, 1, INDEXED>(blocks, w, static_cast<const int*>(x_il), nullptr, y, n_in, n_out, s, pf, row_map);
         return;
     }
     const Q81IlParts parts = q8_1_il_parts(x_il, n_in, ncols);
     const int* xq = I::PM ? parts.pm : parts.bm;
     const float* xd = parts.d;
     switch (ncols) {
-#define STRATA_IL_CASE(N) case N: launch_il_one<I, N, R>(blocks, w, xq, xd, y, n_in, n_out, s, pf); break;
+#define STRATA_IL_CASE(N) case N: launch_il_one<I, N, R, N, INDEXED>(blocks, w, xq, xd, y, n_in, n_out, s, pf, row_map); break;
         STRATA_IL_CASE(2) STRATA_IL_CASE(3) STRATA_IL_CASE(4)
 #undef STRATA_IL_CASE
         // 147-verify: 5..8 columns (the cp = 8 copy) at 1 or 2 rows a warp; launch_il_rows maps 4 rows to 2 there
-#define STRATA_IL_CASE(N) case N: if constexpr (R <= 2) launch_il_one<I, N, R>(blocks, w, xq, xd, y, n_in, n_out, s, pf); break;
+#define STRATA_IL_CASE(N) case N: if constexpr (R <= 2) launch_il_one<I, N, R, N, INDEXED>(blocks, w, xq, xd, y, n_in, n_out, s, pf, row_map); break;
         STRATA_IL_CASE(6) STRATA_IL_CASE(7) STRATA_IL_CASE(8)
 #undef STRATA_IL_CASE
     case 5:
         if constexpr (R <= 2) {
             if constexpr (std::is_same_v<I, IlIQ4XS>) {
-                if ((il_pad() & 1) != 0) { launch_il_one<I, 6, R, 5>(blocks, w, xq, xd, y, n_in, n_out, s, 0); break; }
+                if ((il_pad() & 1) != 0) { launch_il_one<I, 6, R, 5, INDEXED>(blocks, w, xq, xd, y, n_in, n_out, s, 0, row_map); break; }
             }
-            launch_il_one<I, 5, R>(blocks, w, xq, xd, y, n_in, n_out, s, pf);
+            launch_il_one<I, 5, R, 5, INDEXED>(blocks, w, xq, xd, y, n_in, n_out, s, pf, row_map);
         }
         break;
         default: throw std::invalid_argument("native_mmvq_il requires 1 <= ncols <= 8");
     }
 }
 
-template <typename I>
-void launch_il_rows(int r, const void* weights, const void* x_il, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
+template <typename I, bool INDEXED = false>
+void launch_il_rows(int r, const void* weights, const void* x_il, float* y, int n_in, int n_out, int ncols, cudaStream_t s,
+                    const int32_t* row_map = nullptr) {
     int pf_rows = 0;
     const int pf = il_pf_for(I::F::TYPE, ncols, n_out, &pf_rows);
     if (pf_rows != 0) r = pf_rows;   // the pf table measured its rows with its kernel
     if (ncols > 4 && r == 4) r = 2;   // 5..8 columns: 1 or 2 rows a warp
     switch (r) {
-    case 1: launch_il<I, 1>(weights, x_il, y, n_in, n_out, ncols, s, pf); break;
-    case 4: launch_il<I, 4>(weights, x_il, y, n_in, n_out, ncols, s, pf); break;
-    default: launch_il<I, 2>(weights, x_il, y, n_in, n_out, ncols, s, pf); break;
+    case 1: launch_il<I, 1, INDEXED>(weights, x_il, y, n_in, n_out, ncols, s, pf, row_map); break;
+    case 4: launch_il<I, 4, INDEXED>(weights, x_il, y, n_in, n_out, ncols, s, pf, row_map); break;
+    default: launch_il<I, 2, INDEXED>(weights, x_il, y, n_in, n_out, ncols, s, pf, row_map); break;
     }
 }
 
@@ -5855,6 +5904,8 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     if (strata::core::halo_q4_fast() && rdna_q6k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
 #endif
+    if (ncols == 8 && n_in == 2048 && n_out == 248320 &&
+        q6k_tc_exact_launch(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;
     if (q6_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q6_PACKED=1 heads
     validate_shape(n_in, ncols, 256);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
@@ -7006,6 +7057,36 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
     launch_check();
 }
 
+bool native_mmvq_il_indexed_supported(int ggml_type, int ncols, int n_out) {
+    // Indexed Q6_K loads require the Ampere interleaved table. Dense TC
+    // treats weights as contiguous, so the contiguous-head policy does not apply.
+    return ggml_type == 14 && !native_q6_k_packed_enabled() && ncols >= 1 && ncols <= 8 &&
+           il_arch_ok() && il_cc() == 861 && native_mmvq_il_rows_for(861, 14, ncols, n_out) != 0;
+}
+
+void native_mmvq_il_indexed(int ggml_type, const void* weights, const int32_t* row_map, const void* x_q8_1,
+                            const void* x_il, float* y, int n_in, int n_out, int ncols, void* stream) {
+    if (!native_mmvq_il_indexed_supported(ggml_type, ncols, n_out) || !row_map ||
+        (reinterpret_cast<uintptr_t>(row_map) & 3u) || (reinterpret_cast<uintptr_t>(weights) & 3u) ||
+        (reinterpret_cast<uintptr_t>(x_q8_1) & 3u) || (reinterpret_cast<uintptr_t>(y) & 3u))
+        throw std::invalid_argument("native_mmvq_il_indexed: unsupported type or null row_map");
+    const int r = native_mmvq_il_rows_for(861, ggml_type, ncols, n_out);
+    static const bool reported = [=] {
+        std::fprintf(stderr,"strata indexed graph dispatch: arch=%d type=Q6_K cols=%d rows=%d table_r=%d\n",il_cc(),ncols,n_out,r);
+        return true;
+    }();
+    (void) reported;
+    validate_shape(n_in, ncols, QK);
+    validate_pointer(weights);
+    if (ncols == 1) x_il = x_q8_1;
+    validate_pointer(x_il);
+    validate_pointer(y);
+    validate_stream(stream);
+    const auto s = static_cast<cudaStream_t>(stream);
+    launch_il_rows<IlQ6K, true>(r, weights, x_il, y, n_in, n_out, ncols, s, row_map);
+    launch_check();
+}
+
 #else  // STRATA_HIP_GFX906: no interleaved path
 std::size_t native_q8_1_il_bytes(int n_in, int ncols) { return native_q8_1_bytes(n_in, ncols) * 2; }
 void native_quantize_q8_1_il(const float*, void*, void*, int, int, void*) {
@@ -7015,10 +7096,14 @@ void native_q8_1_interleave(const void*, void*, int, int, void*) {
     throw std::invalid_argument("native_q8_1_interleave is CUDA only");
 }
 bool native_mmvq_il_supported(int, int, int) { return false; }
+bool native_mmvq_il_indexed_supported(int, int, int) { return false; }
 int native_mmvq_il_rows_for(int, int, int, int) { return 0; }
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void*, float* y, int n_in, int n_out,
                     int ncols, void* stream) {
     native_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream);
+}
+void native_mmvq_il_indexed(int, const void*, const int32_t*, const void*, const void*, float*, int, int, int, void*) {
+    throw std::invalid_argument("native_mmvq_il_indexed is CUDA only");
 }
 void native_mmvq_il_tune(int) {}
 bool native_mmvq_set_q8_unroll(int) { return false; }

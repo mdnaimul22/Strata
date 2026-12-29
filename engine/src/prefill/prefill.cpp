@@ -6229,6 +6229,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // STOP between two layers (STRATA_STOP_LAYERS=0: only between chunks, as before).  A cancelled batched read keeps none
         // of its session, only the checkpoints saved before it (generate.cpp: pp_exact), so the chunk is given up where it is:
         // the expert copies end, then this card finishes what was queued, so the next request starts on a quiet card.
+        // Fused routing never visits the host router. Collect only the IDs for
+        // the optional prompt callback, in disjoint slices on the prefill stream.
+        struct RouteBatch {
+            int32_t* rows = nullptr;
+            std::vector<int64_t> layers;
+            decltype(m.cs) stream;
+            ~RouteBatch() {
+                if (!rows) return;
+                if (!layers.empty()) cudaStreamSynchronize(stream);
+                cudaFreeHost(rows);
+            }
+        } routes;
+        routes.stream = m.cs;
         static const bool stop_in_chunk = [] {
             const char* v = std::getenv("STRATA_STOP_LAYERS");
             return v == nullptr || std::atoi(v) != 0;
@@ -7680,6 +7693,24 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // STRATA_PF_P1A=1 (gfx1151): the layer input's FP16 rows for the P1A kernels (p1a_input keeps nullptr otherwise)
                         if (fused_nat && !fp4_nat && !fp8_nat) fused::p1a_input(had_gu ? nullptr : m.mixed_h, m.H_bytes);
                         bool p1a_layer = false;
+                        if (on_routes
+#if defined(STRATA_WITH_LOOP)
+                            && !loop_on
+#endif
+                        ) {
+                            const size_t pitch = (size_t) T * K;
+                            if (!routes.rows && cudaHostAlloc((void**) &routes.rows, pitch * (LE - LB) * sizeof(int32_t),
+                                                              cudaHostAllocDefault) != cudaSuccess) {
+                                err = "prefill: cannot allocate route staging";
+                                return false;
+                            }
+                            routes.layers.push_back(l);
+                            if (cudaMemcpyAsync(routes.rows + pitch * (l - LB), m.ids, pitch * sizeof(int32_t),
+                                                cudaMemcpyDeviceToHost, m.cs) != cudaSuccess) {
+                                err = "prefill: cannot stage prompt routes";
+                                return false;
+                            }
+                        }
                         fused::group(m.ids, T * K, (int) K, (int) m.g->n_expert, m.GU, m.slot_dev, m.src_dev, m.cs);
                         // launches over the experts in id order, each at most kMaxBatch experts (STRATA_PF_BATCH: below)
                         // of which at most a third of the ring streamed: the next batch's blobs arrive while one computes.
@@ -10649,6 +10680,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (on_chunk && !on_chunk(m.R, T, p0, err)) return false;
             host_sync_ms += std::chrono::duration<double, std::milli>(toc2 - toc).count();
             host_chunk_ms += ms_since(toc2);
+        }
+        if (!routes.layers.empty()) {
+            if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                err = "prefill: prompt route copy failed";
+                return false;
+            }
+            for (const auto layer : routes.layers)
+                on_routes(layer, routes.rows + (size_t) T * K * (layer - LB), T * K);
+            routes.layers.clear();
         }
     }
     // Do not drain the successor here. This is the overlap: an intermediate
@@ -13825,4 +13865,3 @@ bool Prefill::run_into_slot(core::SessionState& dst_ss, const int64_t* tokens, i
 }
 
 }  // namespace strata::prefill
-

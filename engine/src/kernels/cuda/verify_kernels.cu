@@ -1,3 +1,4 @@
+#include "strata/core/wide_dispatch.hpp"
 // src/kernels/cuda/verify_kernels.cu - see include/strata/kernels/verify_kernels.hpp.
 //
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
@@ -14,7 +15,6 @@
 #ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
 #endif  // STRATA_RTX30_CUDA
-#define STRATA_Q81_FASTMATH_DIV 1   // #3948: the q8_1 stores divide as native_mmvq.cu (--use_fast_math) does, see q8_1_finite.hpp
 #include "strata/kernels/q8_1_finite.hpp"   // #606: q8_1_ds
 #include "strata/kernels/window_start.hpp"  // KVA: the draft layer's window floor
 #include "strata/kernels/dp4a.hpp"
@@ -2634,6 +2634,13 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         const int pipe_min_t = (w64_pipe_mode >= 9 && w64_pipe_mode <= 12) ? 1 : ((w64_pipe_mode == 8 || w64_pipe_mode == 14) ? 2 : 16);
         const bool pipe_align = (((uintptr_t) h & 15u) == 0) && ((conv_channels & 3) == 0);
         if (w64_pipe_mode > 0 && pipe_align && n_tok >= pipe_min_t && n_tok <= kVerifyMaxT) {
+            if (strata::core::wide_dispatch() && n_tok <= 64) {
+                static thread_local bool seen[65] = {};
+                if (!seen[n_tok]) {
+                    seen[n_tok] = true;
+                    std::fprintf(stderr, "strata: GDN pipeline %d at width %d\n", w64_pipe_mode, int(n_tok));
+                }
+            }
             cudaStream_t st = (cudaStream_t) stream;
             const bool want_out = (t_out_begin < n_tok);
             const bool ro_state = (n_keep == nullptr);
@@ -6186,3 +6193,6 @@ bool gdn_mixer_coop_r97(float* state, const float* conv_hist, const float* qkv, 
 }
 
 }  // namespace strata::kernels
+#if defined(STRATA_RTX30_CUDA) && !defined(__HIPCC__)
+#include "mapped_expert_rows.cuh"
+#endif

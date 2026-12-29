@@ -23,7 +23,6 @@
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/pdl.hpp"
-#define STRATA_Q81_FASTMATH_DIV
 #include "strata/kernels/q8_1_finite.hpp"
 
 #include <cuda_fp16.h>

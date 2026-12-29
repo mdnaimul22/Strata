@@ -1,3 +1,4 @@
+#include "strata/core/runtime_option.hpp"
 #include "../prefill/terminal.hpp"
 #include "strata/artifact/pack_file.hpp"
 #include "strata/core/dispatch_stats.hpp"
@@ -11233,6 +11234,12 @@ int main(int argc, char** argv) {
         }
 #endif
     };
+    const bool indexed_serial = df2_solo && !multi_gpu && !native_head.is_split() &&
+        o.serve && o.batch <= 0 && o.pipeline_windows == 0;
+    // Suffix lookup widens the verifier independently of the draft head.
+    // Budget for the same draft columns the serial block will bind.
+    constexpr int draft_columns = (int) strata::core::Dflash2Drafter::kDrafts;
+    df2.enable_indexed_head(indexed_serial);
     auto df2_head_bytes = [&]() -> int64_t {
         if (df2_expect_share) return 0;   // (its logits are in the 48 MiB the callers add)
         if (strata::core::Dflash2Drafter::head_native()) return (int64_t) 7 * n_vocab * (int64_t) sizeof(float);   // STRATA_DF2_HEAD=native: no pruned copy, the logits of every row
@@ -11242,6 +11249,11 @@ int main(int argc, char** argv) {
             std::fseek(f, 0, SEEK_END);
             const long size = std::ftell(f);
             std::fclose(f);
+            if (indexed_serial && size >= 4 && size % 4 == 0) {
+                const int64_t total = std::min<int64_t>(n_vocab, size / 4 + strata::core::Dflash2Drafter::context_limit());
+                if (strata::core::Dflash2Drafter::indexed_head_usable(native_head.type(), draft_columns, total))
+                    return bytes + total * sizeof(int32_t);
+            }
             if (size >= 4 && size % 4 == 0) bytes += (int64_t) (size / 4) * (int64_t) native_head.row_bytes() + (int64_t) size;
         }
         return bytes;
@@ -18144,7 +18156,13 @@ int main(int argc, char** argv) {
 #else  // not STRATA_RTX30_CUDA: the base text
                 if (strata::core::r9700_q4_draft_active() && o.spec > 8) {
 #endif  // STRATA_RTX30_CUDA
+#ifdef STRATA_RTX30_CUDA
+                const char* narrow = ::strata::program::RuntimeConfig::value("STRATA_DF2_NARROW_TREE");
+                df2.set_tree16_mode(true, true, narrow && std::strcmp(narrow, "1") == 0 &&
+                                    strata::core::rtx30_q4_tree_exact() && !use_mtp && !o.bw_deep_spec);
+#else
                     df2.set_tree16_mode(true, true);
+#endif
 #ifdef STRATA_RTX30_CUDA
                     std::fprintf(stderr, "strata serve: Hybrid Tree%d active (Bayes-optimal T<=%d DFlash2 + multi-node spine suffix + 0-ULP QSA/GDN)\n", std::min<int>(strata::spec::TreePlan16::kMaxT, strata::kernels::kWindowMaxT), std::min<int>(strata::spec::TreePlan16::kMaxT, strata::kernels::kWindowMaxT));
 #else  // not STRATA_RTX30_CUDA: the base text
@@ -20495,6 +20513,16 @@ int main(int argc, char** argv) {
         const bool prompt_warm_on =
             !drive.d.usage.empty() && o.adapt_every > 0 && o.adapt_swaps > 0 && !reference_slots &&
             strata::core::async_promo::prompt_warm_env_on(::strata::program::RuntimeConfig::value("STRATA_ADAPT_PROMPT_WARM"));
+        // Opt-in for fresh, serial DFlash2 prompts. Keep per-request frequencies
+        // separate from the running usage so a short request can change the hot set.
+        const char* seed_env = ::strata::program::RuntimeConfig::value("STRATA_DF2_PROMPT_ROUTES");
+        const bool seed_routes = seed_env && std::strcmp(seed_env, "1") == 0 &&
+            prompt_warm_on && !adapt_zero_stall && !o.adapt_async && !multi_gpu &&
+            o.batch == 0 && !ram_adapt2.on && g.n_expert_used > 0 &&
+            drive.d.usage.size() == (size_t) g.n_layers * (size_t) g.n_expert;
+        std::vector<int32_t> prompt_counts(seed_routes ? drive.d.usage.size() : 0);
+        bool count_routes = false;
+        bool reported_routes = false;
         const bool tier_lags = !drive.d.usage.empty() && (adapt_nowait() || adapt_lag() > 1 || adapt_zero_stall);
         drive.d.evict_sync = serial_windows && tier_lags && (adapt_evict_sync() || drive.d.fetch_admit > 0);
         if (piped_groups && tier_lags && adapt_evict_sync()) {
@@ -21669,6 +21697,11 @@ int main(int argc, char** argv) {
                     std::vector<int32_t> cnt((size_t) g.n_expert, 0);
                     for (int64_t i = 0; i < n; ++i)
                         if (ids[i] >= 0 && ids[i] < g.n_expert) ++cnt[(size_t) ids[i]];
+                    if (count_routes) {
+                        auto* dst = prompt_counts.data() + l * g.n_expert;
+                        for (int64_t e = 0; e < g.n_expert; ++e) dst[e] += cnt[e];
+                        return;
+                    }
                     const int64_t n_tok = std::max<int64_t>(1, n / std::max<int64_t>(1, g.n_expert_used));
                     strata::core::async_promo::seed_usage_from_prefill(
                         drive.d.usage.data() + l * g.n_expert, cnt.data(), (int32_t) g.n_expert,
@@ -31627,6 +31660,13 @@ int main(int argc, char** argv) {
             ver.set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
             if (pipe) ver_b.set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
             bool cancelled = false;
+            struct ResetRouteCount {
+                bool& value;
+                ~ResetRouteCount() { value = false; }
+            } reset_route_count{count_routes};
+            count_routes = seed_routes && req_df2 && !resume && !ajob && !tier_rests() &&
+                           n >= 9 && n <= o.prefill_chunk && req_imgs.empty();
+            if (count_routes) std::fill(prompt_counts.begin(), prompt_counts.end(), 0);
             tr("prompt start", n - 1);
             // STRATA_KQP_COALESCE_BGEN=1 (default ON under STRATA_KQP_PARALLEL=1):
             //   - EXACT mode (default): run each waiting prompt at its exact single-prompt M via Prefill::run_into_slot
@@ -32533,6 +32573,26 @@ int main(int argc, char** argv) {
                 if (use_mtp && cudaStreamSynchronize(mtp.stream()) != cudaSuccess) { err = "the MTP upkeep failed"; return false; }
                 return true;
             };
+            int64_t seeded_layers = 0;
+            if (count_routes && !ajob && !tier_rests()) {
+                for (int64_t l = 0; l < g.n_layers; ++l) {
+                    const auto* counts = prompt_counts.data() + l * g.n_expert;
+                    int64_t hits = 0;
+                    for (int64_t e = 0; e < g.n_expert; ++e) hits += counts[e];
+                    const int64_t rows = hits / g.n_expert_used;
+                    if (rows < 8) continue;
+                    auto* usage = drive.d.usage.data() + l * g.n_expert;
+                    const float weight = std::min(0.5f, 128.0f / (float) rows);
+                    for (int64_t e = 0; e < g.n_expert; ++e)
+                        usage[e] = 0.125f * usage[e] + weight * (float) counts[e];
+                    ++seeded_layers;
+                }
+            }
+            if (seeded_layers && !reported_routes) {
+                std::fprintf(stderr, "strata serve: DFlash2 prompt routes seeded %lld layers\n", (long long) seeded_layers);
+                reported_routes = true;
+            }
+            count_routes = false;
             const int64_t rounds_at_start = rounds;
             for (int64_t i = 0; i < p; ++i) consumed.push_back((int32_t) ids[(size_t) i]);
             // #4590: where the penalty window may start in `consumed` (see pen_prompt above): the end of the prompt without its
@@ -33427,6 +33487,22 @@ int main(int argc, char** argv) {
                 }
                 return sfx_cached_k;
             };
+            // A deterministic proposal can corroborate a suffix. Never condition
+            // a probabilistic MTP window on its sampled tokens.
+            const char* confirm_env = ::strata::program::RuntimeConfig::value("STRATA_DF2_CONFIRM_COPY");
+            const bool confirm_copy = confirm_env && std::strcmp(confirm_env, "1") == 0 &&
+                req_df2 && draft_on && !use_mtp && !linear_on && !batch_direct_slot && !req_mask &&
+                o.suffix_draft > 0 && o.lookup_chain == 0 && S_look >= 8 && !trace_nopick;
+            int copy_cooldown = 0;
+            bool copy_extended = false;
+            auto copy_width = [&](int count, int match, int64_t pos, bool extended) -> int {
+                if (copy_cooldown || match < 7 || count < 7 || pos >= o.max_context) return 0;
+                if (!extended && (match < 16 || count < 16) && count < 32) return 0;
+                const int cap = std::min({extended ? 64 : 16, count + 1, (int) S_look,
+                                          (int) std::min<int64_t>(64, o.max_context - pos)});
+                const int width = cap >= 8 ? policy.fit(cap) : 0;
+                return width >= 8 && width <= cap ? width : 0;
+            };
 #if defined(STRATA_HAVE_DFLASH2)
 #if defined(STRATA_GPU_METAL)
             const int df2_skip_min = strata::spec::df2_lookup_skip_min(8);
@@ -33452,6 +33528,22 @@ int main(int argc, char** argv) {
             // a long suffix match (or ShadowSam json/diff match >= shadow_skip_min, or R9700 high-certainty SAM fast-skip):
             // the next round's DFlash2 draft is deferred to that round's start (spec/window_rule.hpp)
             auto defer_df2 = [&](int a_) -> bool {
+                if (confirm_copy) {
+                    if (!copy_extended) return false;
+                    // The accepted tokens and bonus are already in the suffix history.
+                    // A short match, disabled graph or context boundary ends the streak.
+                    const int count = sfx_propose_once(S_look - 1);
+                    if (!copy_width(count, sfx_cached_match, p + a_ + 1, true)) {
+                        copy_extended = false;
+                        return false;
+                    }
+                    df2_deferred = true;
+                    dfr_sam_fast_skip = false;
+                    dfr_n = a_ + 1;
+                    dfr_pos = p;
+                    dfr_anchor = outv[(size_t) a_];
+                    return true;
+                }
                 if (o.suffix_draft <= 0 || !req_df2 || (use_mtp && strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_HYBRID_MTP", false))) return false;
                 if (srv_sam_fast_skip_on && serve_ubtree_ready && req_sp.greedy && req_sp.temperature <= 0.0f &&
                     hist_n == 0 && !req_sp.logit_bias && req_logprobs < 0 && fol == nullptr &&
@@ -33506,8 +33598,29 @@ int main(int argc, char** argv) {
             const bool srv_mtp_tree = serve_ubtree_ready && !req_df2 && use_mtp && req_sp.greedy && req_sp.temperature <= 0.0f &&
                                       hist_n == 0 && !req_sp.logit_bias && req_logprobs < 0 && fol == nullptr &&
                                       strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_MTP_TREE", true);
-            const bool srv_ubtree_req = !batch_direct_slot && serve_ubtree_ready && (req_df2 || srv_mtp_tree) && req_sp.greedy && req_sp.temperature <= 0.0f &&
-                                        hist_n == 0 && !req_sp.logit_bias && req_logprobs < 0 && fol == nullptr;
+            const bool narrow_df2 = req_df2 && df2.narrow_tree();
+            const bool sampled_tree = narrow_df2 && !req_sp.greedy && req_sp.temperature == 1.f &&
+                req_sp.top_p == .95f && req_sp.top_k == 20 && req_sp.min_p == 0.f &&
+                !req_mask && !linear_on && req_sp.penalty_present == 0.f &&
+                req_sp.penalty_repeat == 1.f && req_sp.penalty_freq == 0.f;
+            const bool srv_ubtree_req = !batch_direct_slot && serve_ubtree_ready &&
+                (sampled_tree || (!narrow_df2 && (req_df2 || srv_mtp_tree) && req_sp.greedy && req_sp.temperature <= 0.0f)) &&
+                hist_n == 0 && !req_sp.logit_bias && req_logprobs < 0 && fol == nullptr;
+            // Seed the latency model, then update it with measured costs for this request.
+            double row_ms[9] = {0, 16, 19, 22, 25, 27.5, 30, 32.5, 35};
+            double fork_ms = 2.5;
+            int planned = 0, forks = 0;
+            auto choose_prefix = [&](int cap) {
+                int pick = 1;
+                double mass = 1, cost = row_ms[1], best = 1 / cost;
+                for (int n = 2; n <= std::min({8, cap, srv_tree16.T}); ++n) {
+                    mass += double(srv_tree16.reach[n - 1]) * std::pow(.954, srv_tree16.depth[n - 1]);
+                    cost = std::max(cost + 1., row_ms[n]);
+                    const double rate = mass / (cost + (srv_tree16.is_linear_prefix(n) ? 0. : fork_ms));
+                    if (rate > best) { best = rate; pick = n; }
+                }
+                return pick;
+            };
             const bool srv_hybrid_mtp = srv_ubtree_req && req_df2 && use_mtp && df2.tree16_mode() &&
                                         strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_HYBRID_MTP", false);
             const bool srv_mtp_2br = srv_ubtree_req && req_df2 && use_mtp && df2.tree16_mode() &&
@@ -33815,20 +33928,29 @@ int main(int argc, char** argv) {
                     for (size_t i = (size_t) strata::core::Dflash2Drafter::kDrafts; i < drafts.size(); ++i) { drafts[i] = 0; dprob[i] = 0.0f; }
                 }
             };
+            // The anchor is known at commit. Defer the other direct reads until
+            // the verifier has picked the actual branch, width and suffix.
+            static const bool early_anchor = [] {
+                const char* v = ::strata::program::RuntimeConfig::value("STRATA_PLE_BONUS_EARLY");
+                return v && std::atoi(v) != 0;
+            }();
+            const bool selected_reads = narrow_df2 && !batch_direct_slot && ss.ple.ready() && ss.ple.table &&
+                ss.ple.table->mode() == strata::kernels::PleIo::Direct &&
+                (sampled_tree || req_sp.greedy || req_sp.penalty_present != 0.f ||
+                 req_sp.penalty_repeat != 1.f || req_sp.penalty_freq != 0.f);
+            auto prefetch_anchor = [&](int32_t token) {
+                if (o.no_ple_prefetch || !early_anchor || !ss.ple.ready() || !ss.ple.table) return;
+                uint32_t rows[strata::kernels::PLE_N_HEADS];
+                int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+                strata::kernels::ngram_rows(&token, prev, 1, ss.ple.consts, rows);
+                ss.ple.table->prefetch_rows(rows);
+            };
             auto draft_df2 = [&](int a_) -> bool {
                 if (!flush_solo_df2(p)) return false;
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                 float pp[strata::core::Dflash2Drafter::kDrafts];
                 const float* tp = df2_win_taps(a_ + 1, err);
-                // STRATA_PLE_BONUS_EARLY=1: the bonus token's PLE rows depend only on committed tokens, so issue
-                // them before the draft (~2.6 ms earlier); the read-ahead after the draft deduplicates the key.
-                static const bool ple_bonus_early = [] { const char* v = std::getenv("STRATA_PLE_BONUS_EARLY"); return v != nullptr && std::atoi(v) != 0; }();
-                if (ple_bonus_early && ss.ple.ready() && ss.ple.table != nullptr) {
-                    int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
-                    uint32_t rows16[strata::kernels::PLE_N_HEADS];
-                    strata::kernels::ngram_rows(&outv[(size_t) a_], prev, 1, ss.ple.consts, rows16);
-                    ss.ple.table->prefetch_rows(rows16);
-                }
+                if (!selected_reads) prefetch_anchor(outv[(size_t) a_]);
                 const Clock::time_point tb1_0 = Clock::now();
                 int mtp_got = 0;
                 int32_t mtp_t4[strata::core::MtpDrafter::kTop4MaxSteps * 4] = {};
@@ -34147,7 +34269,7 @@ int main(int argc, char** argv) {
                     run_df2_chain(p + (a_ + 1), dd, pp);
                 }
                 }
-                if (ss.ple.ready() && ss.ple.table != nullptr) {   // the PLE rows of the next window's tokens, read ahead (as the MTP's draft does)
+                if (!selected_reads && !o.no_ple_prefetch && ss.ple.ready() && ss.ple.table != nullptr) {
                     int n_pf = 0;
                     const int cap = std::min<int>(S_mtp, (int) drafts.size() + 1);
                     for (int t = 1; t < cap && (req_spec_min_p <= 0.0 || dprob[(size_t) t - 1] >= (float) req_spec_min_p); ++t) ++n_pf;
@@ -34277,14 +34399,24 @@ int main(int argc, char** argv) {
                     } else {
                         const int kd = sfx_propose_once(S_look - 1);
                         const int md = sfx_cached_match;
-                        const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
+                        // Recheck after policy.set_context and any graph or width changes.
+                        // Keep the usual tap update below even when no proposal is needed.
+                        int lookup_width = 0;
+                        if (confirm_copy) {
+                            if (copy_extended) lookup_width = copy_width(kd, md, p, true);
+                            if (!lookup_width) copy_extended = false;
+                        } else if (kd > 0) {
+                            const auto pk = policy.choose(S_mtp, kd, md);
+                            if (pk.lookup && !trace_nopick) lookup_width = pk.t;
+                        }
                         // the taps this round reads: on a layer split every stage's rows are gathered onto the drafter's
                         // card, and a bare ver.tap_dev() is one verifier's buffer - null on a stage that holds none of the
                         // tapped layers, which the drafter could only report as "the taps buffer moved after capture"
                         const float* tpd = df2_win_taps(dfr_n, err);
                         if (tpd == nullptr) { std::printf("ERR %s%c", err.c_str(), 10); return 1; }
-                        if (kd > 0 && pk.lookup && !trace_nopick) {
-                            dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
+                        if (lookup_width > 0) {
+                            dfr_lookup = true; dfr_T = lookup_width; dfr_match = md;
+                            if (confirm_copy) srv_have_tree = false;
                             if (solo_df2_defer && n_stages == 1) {
                                 if (solo_dfr_cnt + dfr_n > 2000 && !flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                                 const int off0 = (int) (dfr_pos % 2048);
@@ -34352,7 +34484,27 @@ int main(int argc, char** argv) {
                             std::copy_n(span.ids.begin(),T-1,drafts.begin());
                         }
                     }
-                    if (!spans && o.suffix_draft > 0 && !first_window && !dfr_lookup && !sam_fast_skip_round) {
+                    if (!spans && confirm_copy && !first_window && !merged && !dfr_lookup && !sam_fast_skip_round) {
+                        const int count = sfx_propose_once(S_look - 1);
+                        const int match = sfx_cached_match;
+                        const int required = match >= 16 && count >= 16 ? 1 : 2;
+                        const int width = copy_width(count, match, p, false);
+                        if (width && T > required &&
+                            std::equal(sbuf.begin(), sbuf.begin() + required, drafts.begin())) {
+                            // Select this round's source now. Window construction reads
+                            // sbuf directly when from_sfx is set, preserving draft diagnostics.
+                            T = o.lookup_max_t > 0 ? graph_fits(width, p) : width;
+                            if (T < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                            from_sfx = true;
+                            sfx_match = match;
+                            srv_have_tree = false;
+                            if (df2_trace != nullptr) {
+                                tr_k = std::min(count, 16);
+                                tr_match = match;
+                                std::copy_n(sbuf.begin(), tr_k, tr_s.begin());
+                            }
+                        }
+                    } else if (!spans && o.suffix_draft > 0 && !first_window && !dfr_lookup && !sam_fast_skip_round) {
                         const int k = sfx_propose_once(S_look - 1);
                         sfx_match = sfx_cached_match;
                         if (df2_trace != nullptr) {
@@ -34470,6 +34622,7 @@ int main(int argc, char** argv) {
                 bool srv_round_tree = false;
 #if defined(STRATA_HAVE_DFLASH2)
                 if (srv_ubtree_req && srv_have_tree && !req_mask && !first_window && !merged && (!from_sfx || !dfr_lookup) && !gated_proposal &&
+                    (!sampled_tree || (!from_sfx && p < 125000 && p + T < o.max_context - 16)) &&
                     chain_n == 0 && !win_forced && srv_tree16.tok[0] == x) {
                     const bool tree16_on = srv_mtp_tree || df2.tree16_mode();
                     const int max_t_tree = tree16_on ? strata::spec::TreePlan16::kMaxT : strata::spec::TreePlan::kMaxT;
@@ -34487,7 +34640,7 @@ int main(int argc, char** argv) {
                     if (tree_cap >= 2) {
                         // Graft 128K Incremental SAM (or v2 SuffixDrafter) matches onto TreePlan16/32 at zero GPU cost
 #ifdef STRATA_RTX30_CUDA
-                        const bool rtx30_sfx_graft = strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_SUFFIX_GRAFT", true);
+                        const bool rtx30_sfx_graft = !sampled_tree && strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_SUFFIX_GRAFT", true);
                         if (!sam_fast_skip_round && o.suffix_draft > 0 && tree16_on &&
                             (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SUFFIX_GRAFT", true) || rtx30_sfx_graft)) {
 #else  // not STRATA_RTX30_CUDA: the base text
@@ -34636,6 +34789,12 @@ int main(int argc, char** argv) {
 #else  // not STRATA_RTX30_CUDA: the base text
                             : srv_dink.choose_tree16_T(srv_tree16, tree_cap, sam_fast_skip_round ? (df2.sparse_kv_enabled() ? 1.48 : 1.25) : 0.0);
 #endif  // STRATA_RTX30_CUDA
+                        if (sampled_tree) {
+                            T_tree = choose_prefix(tree_cap);
+                            if (T_tree == 1) T = 1;
+                            ++planned;
+                            if (!srv_tree16.is_linear_prefix(T_tree)) ++forks;
+                        }
                         if (T_tree >= 2 && (!srv_tree16.is_linear_prefix(T_tree) || T_tree - 1 > (int) drafts.size())) {
                             T = T_tree;
                             srv_round_tree = true;
@@ -34693,6 +34852,20 @@ int main(int argc, char** argv) {
                         else chain_n = i - T_mtp + 1;
                         T = i + 1;
                         break;
+                    }
+                }
+                // Issue the selected paths before verify staging. Ancestors in a
+                // tree window need not be adjacent in the flattened token buffer.
+                if (req_df2 && !merged && !first_window && !batch_direct_slot && !o.no_ple_prefetch &&
+                    ss.ple.ready() && ss.ple.table && ss.ple.table->mode() == strata::kernels::PleIo::Direct) {
+                    for (int i = 0; i < T; ++i) {
+                        const int parent = i && srv_round_tree ? srv_tree16.parent[i] : i - 1;
+                        const int grand = parent > 0 && srv_round_tree ? srv_tree16.parent[parent] : parent - 1;
+                        int32_t prev[] = {grand < 0 ? ss.ple_prev[grand + 2] : window[(size_t) grand],
+                                          parent < 0 ? ss.ple_prev[1] : window[(size_t) parent]};
+                        uint32_t rows[strata::kernels::PLE_N_HEADS];
+                        strata::kernels::ngram_rows(&window[(size_t) i], prev, 1, ss.ple.consts, rows);
+                        ss.ple.table->prefetch_rows(rows);
                     }
                 }
                 // 3-1: the mask exchange, with this window's drafts on the MQ line.  The server looks them through
@@ -35098,7 +35271,8 @@ int main(int argc, char** argv) {
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
                 bool adapt_ok = true;
                 // (--adapt-async 1: the asynchronous tier above instead, ticked before the window)
-                if (!drive.d.usage.empty() && !tier_rests() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
+                if (!drive.d.usage.empty() && !tier_rests() && !ajob && pending.empty() &&
+                    ((seeded_layers && rounds - rounds_at_start < 8) || ((rounds + 1) % o.adapt_iv(rounds)) == 0)) {
                     adapt_active_slots = 1;
                     auto usnap = snapshot_usage();
                     adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
@@ -35255,6 +35429,10 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 ++rounds;
                 if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
+#if defined(STRATA_HAVE_DFLASH2)
+                if (selected_reads && draft_on && !merged && !eos && produced_n < cap_now())
+                    prefetch_anchor(outv[(size_t) a]);
+#endif
                 const Clock::time_point tw2 = Clock::now();
                 // coupled drafts with penalties: the next window's row-0 history (`consumed` holds this window's
                 // commit, outv[a] is its row 0) - the drafts extend it on the device as the verify rows will
@@ -35311,6 +35489,13 @@ int main(int argc, char** argv) {
                     }
                     return ok;
                 };
+                // Use this verdict, not the previous round's, when deciding whether
+                // the next draft can be skipped. Partial acceptance always breaks a run.
+                if (confirm_copy) {
+                    copy_extended = from_sfx && !merged && !srv_round_tree && T >= 8 && a == T - 1;
+                    if (from_sfx && 2 * a < T - 1) copy_cooldown = a ? 2 : 4;
+                    else if (copy_cooldown) --copy_cooldown;
+                }
                 bool drafted = !draft_on || solo_mtp_oom_skip || eos || produced_n >= cap_now() ||
                                (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : draft_mtp_only());
                 if (!drafted && !req_df2 && strata::core::shared_kv_is_pool_oom_error(err) &&
@@ -35414,8 +35599,19 @@ int main(int argc, char** argv) {
                     finish = "cancel";
                     break;
                 }
+#if defined(STRATA_HAVE_DFLASH2)
+                if (sampled_tree && (eos || produced_n >= cap_now()))
+                    std::fprintf(stderr, "strata: sampled prefix plans %d, branches %d\n", planned, forks);
+#endif
                 if (timed_round) {
                     const double r_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (sampled_tree && !from_sfx && T >= 1 && T <= 8 && r_ms > 5. && r_ms < 75.) {
+                        if (srv_round_tree)
+                            fork_ms = std::clamp(.94 * fork_ms + .06 * (r_ms - row_ms[T]), 1., 7.);
+                        else row_ms[T] = .92 * row_ms[T] + .08 * r_ms;
+                    }
+#endif
                     if (r_ms > 0.1) {
                         const double r_rate = (double) (a + 1) / r_ms;
                         srv_ub_ema_rate = (srv_ub_ema_rate <= 0.0) ? r_rate : (0.85 * srv_ub_ema_rate + 0.15 * r_rate);

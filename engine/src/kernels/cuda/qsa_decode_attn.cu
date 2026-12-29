@@ -2934,7 +2934,7 @@ bool attn_pf_dev() {   // the current card runs the STRATA_ATTN_PF kernels: a CU
 bool attn_pf_on() {   // per device: a layer split can mix cards
     static const bool env = [] {
         const char* v = std::getenv("STRATA_ATTN_PF");
-        return v != nullptr && std::atoi(v) != 0 && strata::core::q4_opt_enabled();
+        return v != nullptr && std::atoi(v) != 0 && strata::core::q4_arch_exact();
     }();
     return env && attn_pf_dev();
 }

@@ -1,6 +1,6 @@
 // include/strata/kernels/q6k_tc_exact_contract.hpp - Pure-C++ geometry, parser, schedule, and
 // SMEM/eligibility contract for STRATA_Q6K_TC_EXACT=1|2 (opt-in 0-ULP coalesced cp.async.cg +
-// exact-4 mma.m16n8k16 Q6_K wide MMVQ for ncols = 9..16, CUDA sm_80+).
+// exact-4 mma.m16n8k16 Q6_K wide MMVQ for ncols = 8..16, CUDA sm_80+).
 //
 // Dependency-free header shared verbatim between q6k_tc_exact.cuh, native_mmvq.cu, and host CPU tests.
 #pragma once
@@ -66,6 +66,7 @@ static_assert(kSmemTotalBytes == 45312 && (kSmemTotalBytes + 1024) <= 49152 &&
                   2 * (kSmemTotalBytes + 1024) <= 101376,
               "static SMEM must fit <= 48 KiB default limit and 2 CTAs/SM inside 99 KiB opt-in carveout");
 
+/// Both policies also admit eight columns when the exact tile checks pass.
 /// Strict parse for STRATA_Q6K_TC_EXACT:
 ///   "1" -> mode 1: ncols in [9..16], n_out >= 256 (all dense Q6_K projections)
 ///   "2" -> mode 2: ncols in [9..16], n_out >= 1024 (large Q6_K projections incl. lm_head)
@@ -93,18 +94,18 @@ STRATA_Q6K_TC_EXACT_HD constexpr bool eligible(int mode, bool multi_exact, int n
     return min_no > 0 && multi_exact && arch_sm80_ok && is_device_mem &&
            (n_in >= kBlockElems) && ((n_in % kBlockElems) == 0) &&
            (n_out >= min_no) &&
-           (ncols > 8) && (ncols <= kTileCols) && (ncols <= max_cols) &&
+           (ncols >= 8) && (ncols <= kTileCols) && (ncols <= max_cols) &&
            ((w_addr & 1u) == 0u) && ((x_addr & 15u) == 0u) && ((y_addr & 3u) == 0u);
 }
 
 /// Whether STRATA_Q6K_TC_EXACT=1|2 should be tried before non-0-ULP dense_i8_tc in native_mmvq.
-/// True ONLY for Q6_K (type 14) in ncols=9..16 with multi_exact enabled and n_out >= min_n_out_for_mode(mode),
+/// True ONLY for Q6_K (type 14) in ncols=8..16 with multi_exact enabled and n_out >= min_n_out_for_mode(mode),
 /// leaving Q8_0/Q4_K/Q5_K/IQ4_XS, small n_out under mode=2, and !multi_exact untouched.
 STRATA_Q6K_TC_EXACT_HD constexpr bool blocks_dense_tc(int mode, bool multi_exact, int ggml_type,
                                                       int n_out, int ncols, int max_cols) noexcept {
     const int min_no = min_n_out_for_mode(mode);
     return min_no > 0 && multi_exact && ggml_type == kTypeQ6K &&
-           n_out >= min_no && ncols > 8 && ncols <= kTileCols && ncols <= max_cols;
+           n_out >= min_no && ncols >= 8 && ncols <= kTileCols && ncols <= max_cols;
 }
 
 /// Exact warp kw (0..7) coordinate mapping matching Q6KTraits lane = 4 * kw + w4 (w4 in 0..3).

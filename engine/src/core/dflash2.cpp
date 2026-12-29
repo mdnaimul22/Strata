@@ -1,5 +1,7 @@
+#include "strata/core/runtime_option.hpp"
 // src/core/dflash2.cpp - see include/strata/core/dflash2.hpp.
 #include "strata/core/dflash2.hpp"
+#include <cmath>
 #include "strata/kernels/window_limits.hpp"
 #include "strata/core/dflash2_attention_mode.hpp"
 #include "strata/core/geometry.hpp"
@@ -143,6 +145,24 @@ void df2_quant_q4_0(const float* x, void* dst, int64_t n) { ggml_quantize_chunk(
 
 }  // namespace
 
+int64_t Dflash2Drafter::context_limit() {
+    char option_value[32]{};
+    const char* v = strata::core::runtime_option("STRATA_DF2_CTX_ROWS", option_value);
+    return v ? std::min<int64_t>(1024, std::max<int64_t>(0, std::atoll(v))) : 0;
+}
+
+bool Dflash2Drafter::indexed_head_usable(int type, int drafts, int64_t rows) {
+#ifdef STRATA_RTX30_CUDA
+    char option_value[32]{};
+    const char* index = strata::core::runtime_option("STRATA_DF2_INDEXED_HEAD", option_value);
+    if (index && index[0] == '1' && rows > 0 && rows <= 248320 && drafts > 0 && drafts <= kDrafts)
+        return kernels::native_mmvq_il_indexed_supported(type, drafts, (int) rows);
+#else
+    (void) type; (void) drafts; (void) rows;
+#endif
+    return false;
+}
+
 Dflash2Drafter::~Dflash2Drafter() {
     if (device_ < 0) return;
     prof_report();
@@ -184,7 +204,11 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (h_logq_) cudaFreeHost(h_logq_);
     if (h_logd_) cudaFreeHost(h_logd_);
     fr(rb_q_); fr(rb_d_); fr(rb_pos_);
-    if (!blob_shared_) fr(blob_);
+    if (!blob_shared_) {
+        fr(blob_);
+        fr(hot_books_);
+        if (host_books_) cudaFreeHost(host_books_);
+    }
 #ifdef STRATA_RTX30_CUDA
     fr(landing_);
     dpend_.clear([this](float* p) {
@@ -201,6 +225,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     for (int l = 0; l < kMaxLayers; ++l) { fr(kring_[l]); fr(vring_[l]); }
     fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
     fr(gate_); fr(up_); fr(mlp_); fr(part_); fr(fn_); fr(logits_); fr(topval_); fr(hsel_); fr(toptok_); fr(topscratch_);
+    if (h_ctx_ids_) cudaFreeHost(h_ctx_ids_);
     if (!dhead_shared_ && !blob_shared_) {
         if (dhead_ != nullptr && head_type_ == 14) kernels::native_q6_k_unpack(dhead_);
         fr(dvocab_); fr(dhead_);
@@ -481,7 +506,48 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
         err = e.what();
         return false;
     }
+    const auto& pred = find("candidate_selector.predecessor_codebook");
+    const auto& succ = find("candidate_selector.successor_codebook");
+    const size_t book_bytes = (size_t) pred.bytes;
+    // Keep file offsets separate from the packed device offsets. No change for
+    // regular loads, Q4 books, or a device without mapped host memory.
+    std::vector<uint64_t> offsets;
+    for (const auto& tensor : tensors_) offsets.push_back(tensor.off);
+#if defined(STRATA_RTX30_CUDA) && !defined(STRATA_USE_HIP)
+#if defined(_MSC_VER)
+    char flag[2]{};
+    size_t flag_size = 0;
+    const bool indexed = getenv_s(&flag_size, flag, sizeof(flag), "STRATA_DF2_INDEXED_BOOKS") == 0 && flag[0] == '1';
+#else
+    const char* flag = std::getenv("STRATA_DF2_INDEXED_BOOKS");
+    const bool indexed = flag && std::strcmp(flag, "1") == 0;
+#endif
+    if (indexed && pred.dtype == "bf16" && succ.dtype == "bf16" &&
+        pred.bytes == succ.bytes && book_bytes == (size_t) vocab_ * rank_ * sizeof(uint16_t) &&
+        (book_bytes % 256) == 0) {
+        void* mapped = nullptr;
+        if (cudaHostAlloc((void**) &host_books_, 2 * book_bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+            cudaHostGetDevicePointer(&mapped, host_books_, 0) == cudaSuccess) {
+            pred_book_.base = static_cast<const uint16_t*>(mapped);
+            succ_book_.base = pred_book_.base + book_bytes / sizeof(uint16_t);
+            total = 0;
+            for (auto& tensor : tensors_) {
+                if (&tensor == &pred || &tensor == &succ) continue;
+                tensor.off = total;
+                total += (tensor.bytes + 255ull) & ~255ull;
+            }
+        } else {
+            if (host_books_) cudaFreeHost(host_books_);
+            host_books_ = nullptr;
+            (void) cudaGetLastError();
+        }
+    }
+#endif
     if (cudaMalloc((void**) &blob_, total) != cudaSuccess) { err = "dflash2: the pack does not fit in VRAM (" + std::to_string(total >> 20) + " MiB)"; return false; }
+    if (!host_books_) {
+        pred_book_.base = reinterpret_cast<const uint16_t*>(blob_ + pred.off);
+        succ_book_.base = reinterpret_cast<const uint16_t*>(blob_ + succ.off);
+    }
     vram_ += total;
     uint64_t max_bytes = 0;
     for (const Tensor& t : tensors_) max_bytes = std::max(max_bytes, t.bytes);
@@ -489,13 +555,19 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
     uint8_t* tmp = nullptr;
     if (cudaMalloc((void**) &tmp, max_bytes) != cudaSuccess) { err = "dflash2: upload scratch"; return false; }
     struct TmpFree { uint8_t* p; ~TmpFree() { cudaFree(p); } } tmp_free{tmp};
+    size_t file_index = 0;
     for (const Tensor& t : tensors_) {
+        const uint64_t file_offset = offsets[file_index++];
 #if defined(_WIN32)
-        _fseeki64(f, data_off + (long long) t.off, SEEK_SET);
+        _fseeki64(f, data_off + (long long) file_offset, SEEK_SET);
 #else
-        fseeko(f, data_off + (off_t) t.off, SEEK_SET);
+        fseeko(f, data_off + (off_t) file_offset, SEEK_SET);
 #endif
         if (std::fread(stage.data(), 1, t.bytes, f) != t.bytes) { err = "dflash2: the pack is shorter than its index"; return false; }
+        if (host_books_ && (&t == &pred || &t == &succ)) {
+            std::memcpy(host_books_ + (&t == &pred ? 0 : book_bytes), stage.data(), t.bytes);
+            continue;
+        }
         if (t.dtype == "q8_0") {   // GGUF blocks -> the tiled qs plane at the tensor's offset, then the d plane (same total bytes)
             if (cudaMemcpy(tmp, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
             kernels::df2_q8_tile(tmp, blob_ + t.off, blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols, (int) t.cols, t.rows * t.cols / 32, nullptr);
@@ -662,7 +734,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
     if (!mapped((r97_2br ? 64 : 32) * 4, (void**) &hd, &dd)) { err = "dflash2: mapped staging"; return false; }
     h_meta_ = (int32_t*) hd;
     m_meta_ = (int32_t*) dd;
-    if (!mapped((r97_2br ? 1024 : 512) * 4, &hd, &dd)) { err = "dflash2: mapped output"; return false; }
+    if (!mapped((r97_2br ? 1024 : 512 + 7 * 16 + (1 + 6 * 16) * 16) * 4, &hd, &dd)) { err = "dflash2: mapped output"; return false; }
     h_out_ = (int32_t*) hd;
     out_tok_ = (int32_t*) dd;            // the select kernel writes the 7 picks here (host-visible) ...
     out_prob_ = (float*) dd + 16;        // ... and their probabilities at +16 ints
@@ -811,13 +883,46 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
     head_type_ = head_type;
     n_dvocab_ = head_rows;
     if (!vocab.empty()) {
-        n_dvocab_ = (int64_t) vocab.size();
+        if (!head_indexed_) n_dvocab_ = (int64_t) vocab.size();
         if (dhead_shared_) {   // the MTP drafter's copy of the same vocabulary (checked in bind)
             dvocab_ = const_cast<int32_t*>(shared_.vocab_dev);
         } else {
-            if (cudaMalloc((void**) &dvocab_, vocab.size() * 4) != cudaSuccess) { err = "dflash2: draft vocabulary"; return false; }
-            vram_ += vocab.size() * 4;
-            cudaMemcpy(dvocab_, vocab.data(), vocab.size() * 4, cudaMemcpyHostToDevice);
+            if (cudaMalloc((void**) &dvocab_, (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: draft vocabulary"; return false; }
+            vram_ += (uint64_t) n_dvocab_ * 4;
+            if (cudaMemcpy(dvocab_, vocab.data(), vocab.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+                (n_dvocab_ > (int64_t)vocab.size() && cudaMemset(dvocab_ + vocab.size(), 0xff,
+                 (size_t)(n_dvocab_ - (int64_t)vocab.size()) * 4) != cudaSuccess)) {
+                err = "dflash2: vocabulary initialization failed";
+                return false;
+            }
+        }
+    }
+    if (host_books_ && !hot_books_ && !vocab.empty() && vocab.size() < (size_t) vocab_) {
+        const size_t stride = (size_t) rank_ * sizeof(uint16_t);
+        const size_t span = vocab.size() * stride;
+        const size_t bytes = 2 * span + (size_t) vocab_ * sizeof(int32_t);
+        std::vector<int32_t> index((size_t) vocab_, -1);
+        std::vector<uint8_t> image(bytes);
+        for (size_t i = 0; i < vocab.size(); ++i) {
+            const int id = vocab[i];
+            if (id < 0 || id >= vocab_) { err = "dflash2: invalid selector token"; return false; }
+            index[id] = (int32_t) i;
+            const auto* src = host_books_ + id * stride;
+            std::memcpy(image.data() + i * stride, src, stride);
+            std::memcpy(image.data() + span + i * stride, src + (size_t) vocab_ * stride, stride);
+        }
+        std::memcpy(image.data() + 2 * span, index.data(), index.size() * sizeof(int32_t));
+        if (cudaMalloc((void**) &hot_books_, bytes) == cudaSuccess) {
+            if (cudaMemcpy(hot_books_, image.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "dflash2: selector upload failed";
+                return false;
+            }
+            pred_book_.index = succ_book_.index = reinterpret_cast<const int32_t*>(hot_books_ + 2 * span);
+            pred_book_.hot = reinterpret_cast<const uint16_t*>(hot_books_);
+            succ_book_.hot = reinterpret_cast<const uint16_t*>(hot_books_ + span);
+            vram_ += bytes;
+        } else {
+            (void) cudaGetLastError();  // continue with the full mapped books
         }
     }
     if ((n_dvocab_ + kernels::kDf2TopBlocks - 1) / kernels::kDf2TopBlocks > 4096) { err = "dflash2: the head has too many rows for the top-k"; return false; }
@@ -935,6 +1040,25 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         vram_ += bytes;
         hw = dhead_;
         head_rows = (int64_t) vocab.size();
+    } else if (allow_index_ && !vocab.empty() && hw && N_ == 2048 && head_rows == vocab_ &&
+               (reinterpret_cast<uintptr_t>(hw) & 15u) == 0 && (int64_t) vocab.size() <= head_rows &&
+               indexed_head_usable(head->type(), ndraft_, std::min(head_rows, (int64_t) vocab.size() + context_limit()))) {
+        // Index the resident Q6_K table. Extra entries name recent prompt and
+        // accepted response tokens. An unused entry has id -1 and no logit.
+        ctx_base_ = (int64_t) vocab.size();
+        ctx_cap_ = std::min(context_limit(), head_rows - ctx_base_);
+        head_rows = ctx_base_ + ctx_cap_;
+        head_indexed_ = true;
+        if (ctx_cap_) {
+            in_vocab_.assign((size_t) vocab_, 0);
+            for (auto id : vocab) in_vocab_[(size_t) id] = 1;
+            if (cudaHostAlloc((void**) &h_ctx_ids_, (size_t) ctx_cap_ * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+                err = "dflash2: pinned context row IDs";
+                return false;
+            }
+        }
+        std::fprintf(stderr, "strata: indexed Q6_K head, %lld listed + %lld context rows\n",
+                     (long long) ctx_base_, (long long) ctx_cap_);
     } else if (!vocab.empty()) {
         int32_t* dv = nullptr;
         if (cudaMalloc((void**) &dv, vocab.size() * 4) != cudaSuccess || cudaMalloc((void**) &dhead_, (size_t) ((int64_t) vocab.size() * row_bytes)) != cudaSuccess) {
@@ -999,7 +1123,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         const char* e = std::getenv("STRATA_DF2_SHORTLIST");
         return e != nullptr && e[0] == '1';
     }();
-    if (shortlist_on && !head->is_split() && (head_device < 0 || head_device == device_) &&
+    if (!head_indexed_ && shortlist_on && !head->is_split() && (head_device < 0 || head_device == device_) &&
         N_ >= 64 && (N_ % 64) == 0 && (head->type() == GGML_Q4_0 || head->type() == GGML_Q8_0 || head->type() == 14)) {
         int maj = 0;
         const bool sm80 = (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, device_) == cudaSuccess && maj >= 8);
@@ -1263,7 +1387,10 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
             if (!fused_short_done) {
                 // the verify window's head kernel (interleaved activations, rows a warp by the card's table): bitwise native_mmvq's output, so the drafts are the same
                 static const bool il_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
-                if (il_on && native_mmvq_il_supported(head_type_, ndraft_, (int) n_dvocab_)) {
+                if (head_indexed_) {
+                    native_q8_1_interleave(xq_, xil_, N_, ndraft_, cs);
+                    native_mmvq_il_indexed(head_type_, head_w_, dvocab_, xq_, xil_, logits_, N_, (int) n_dvocab_, ndraft_, cs);
+                } else if (il_on && native_mmvq_il_supported(head_type_, ndraft_, (int) n_dvocab_)) {
                     native_q8_1_interleave(xq_, xil_, N_, ndraft_, cs);
                     native_mmvq_il(head_type_, head_w_, xq_, xil_, logits_, N_, (int) n_dvocab_, ndraft_, cs);
                 } else
@@ -1283,21 +1410,29 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
         else gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, cs, sel_xq, sel_xd);
         stamp("gemm:candidate_selector.hidden_projection");
         const auto& pred_t = find("candidate_selector.predecessor_codebook");
-        const auto& succ_t = find("candidate_selector.successor_codebook");
         const bool cb_q4 = pred_t.dtype == "q4_0";
         // Overlap tree tail-sink + df2_select_tree on cs2_ concurrently with linear df2_select on cs
         // (fn_ is dead after line 699 and disjoint from topscratch_; out_tok_[32..79] is disjoint from out_tok_[0..31]).
-        const bool tree_fork = tree_mode_ && cs2_ != nullptr && ev_hs_[0] != nullptr && ev_hs_[1] != nullptr && prof_ == nullptr;
+        const bool tree_fork = tree_mode_ && !narrow_tree_ && cs2_ != nullptr && ev_hs_[0] != nullptr && ev_hs_[1] != nullptr && prof_ == nullptr;
         if (tree_fork) {
             cudaEventRecord(ev_hs_[0], cs);
             cudaStreamWaitEvent(cs2_, ev_hs_[0], 0);
         }
         df2_select(hsel_, topval_, toptok_,
-                   reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
-                   reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
+                   pred_book_,
+                   succ_book_,
                    rank_, ndraft_, d_meta_ + 16, out_tok_, out_prob_, cs, cb_q4,
                    reinterpret_cast<float*>(topscratch_));
-        if (tree_mode_) {
+        if (narrow_tree_) {
+            // Capture the indexed shortlist and the conditional scores already
+            // produced by select_pair, before their scratch storage is reused.
+            constexpr size_t ids = 7 * 16, scores = (1 + 6 * 16) * 16;
+            if (cudaMemcpyAsync(h_out_ + 512, toptok_, ids * sizeof(int32_t), cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
+                cudaMemcpyAsync(h_out_ + 512 + ids, topscratch_, scores * sizeof(float), cudaMemcpyDeviceToHost, cs) != cudaSuccess) {
+                err = "dflash2: conditional score transfer failed";
+                return false;
+            }
+        } else if (tree_mode_) {
             cudaStream_t tcs = tree_fork ? cs2_ : cs;
             float* d_lzt = nullptr;
             if (tree_sink_) {
@@ -1307,8 +1442,8 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
             }
             if (tree16_mode_) {
                 df2_select_tree16(hsel_, topval_, toptok_,
-                                  reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
-                                  reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
+                                  pred_book_,
+                                  succ_book_,
                                   rank_, ndraft_, std::min<int>(strata::spec::TreePlan16::kMaxT, strata::kernels::kWindowMaxT), d_meta_ + 16,
                                   out_tok_ + 128, out_tok_ + 160, out_tok_ + 192,
                                   reinterpret_cast<uint32_t*>(out_tok_ + 224),
@@ -1316,8 +1451,8 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
                                   tcs, cb_q4, d_lzt);
             } else {
                 df2_select_tree(hsel_, topval_, toptok_,
-                                reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
-                                reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
+                                pred_book_,
+                                succ_book_,
                                 rank_, ndraft_, d_meta_ + 16,
                                 out_tok_ + 32, out_tok_ + 40, out_tok_ + 48,
                                 reinterpret_cast<uint32_t*>(out_tok_ + 56),
@@ -1398,6 +1533,8 @@ bool Dflash2Drafter::clone_alloc(const Dflash2Drafter& parent, std::string& err)
     group_ = parent.group_; rank_ = parent.rank_; mask_token_ = parent.mask_token_; theta_ = parent.theta_; eps_ = parent.eps_;
     taps_ = parent.taps_; vocab_ = parent.vocab_; q4_ = parent.q4_; tensors_ = parent.tensors_;
     blob_ = parent.blob_; blob_shared_ = true;
+    pred_book_ = parent.pred_book_;
+    succ_book_ = parent.succ_book_;
     if (green_ == nullptr) green_ = parent.green_;
     return make_streams(err) && alloc(err);
 }
@@ -1407,6 +1544,8 @@ bool Dflash2Drafter::clone_bind(const Dflash2Drafter& parent, std::string& err) 
     const OnDevice on_device(device_);
     embed_ = parent.embed_; head_w_ = parent.head_w_; head_type_ = parent.head_type_; n_dvocab_ = parent.n_dvocab_;
     dvocab_ = parent.dvocab_; dhead_ = parent.dhead_; dhead_shared_ = true;
+    pred_book_ = parent.pred_book_;
+    succ_book_ = parent.succ_book_;
     ndraft_ = parent.ndraft_;
     if (parent.short_i8_ != nullptr && parent.short_base_ > 0) {
         const size_t n_blk_s = (size_t) ((parent.short_base_ + 63) / 64);
@@ -1557,6 +1696,7 @@ void Dflash2Drafter::set_max_drafts(int n) {
     for (auto& e : exec_tree_)
         if (e) { cudaGraphExecDestroy(e); e = nullptr; }
     graph_taps_ = nullptr;
+    if (n != 7) narrow_tree_ = false;
     ndraft_ = n;
 }
 
@@ -1564,19 +1704,23 @@ void Dflash2Drafter::set_tree_mode(bool on, bool tail_sink) {
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
     if (on) spec_ctx_cancel();
 #endif
-    if (on == tree_mode_ && tail_sink == tree_sink_) return;
-    if (tail_sink != tree_sink_) {
+    if (!narrow_tree_ && on == tree_mode_ && tail_sink == tree_sink_) return;
+    if (narrow_tree_ || tail_sink != tree_sink_) {
         const OnDevice on_device(device_);
         cudaDeviceSynchronize();
         for (auto& e : exec_tree_)
             if (e) { cudaGraphExecDestroy(e); e = nullptr; }
     }
+    narrow_tree_ = false;
+    tree16_mode_ = false;
     tree_mode_ = on;
     tree_sink_ = tail_sink;
 }
 
-void Dflash2Drafter::set_tree16_mode(bool on, bool tail_sink) {
-    if (on == tree16_mode_ && on == tree_mode_ && tail_sink == tree_sink_) return;
+void Dflash2Drafter::set_tree16_mode(bool on, bool tail_sink, bool narrow) {
+    narrow = narrow && on && ndraft_ == 7 && !r9700_q4_draft_active();
+    if (on == tree16_mode_ && on == tree_mode_ && tail_sink == tree_sink_ && narrow == narrow_tree_) return;
+    narrow_tree_ = narrow;
     if (device_ >= 0) {
         const OnDevice on_device(device_);
         cudaDeviceSynchronize();
@@ -1618,6 +1762,49 @@ void Dflash2Drafter::last_tree(strata::spec::TreePlan& plan) const {
 void Dflash2Drafter::last_tree16(strata::spec::TreePlan16& plan) const {
     plan = {};
     if (!tree16_mode_ || h_out_ == nullptr) return;
+    if (narrow_tree_) {
+        // Each non-root node indexes a conditional row by its parent's
+        // shortlist rank. Keep every sibling until the prefix budget is spent.
+        struct Edge { int token, parent, rank; float probability; };
+        Edge queue[7 * 16];
+        int ranks[8] = {}, count = 0;
+        const int32_t* ids = h_out_ + 512;
+        plan.parent[0] = -1;
+        plan.tok[0] = h_meta_[16];
+        plan.reach[0] = 1.0f;
+        for (int node = 0; node < 7; ++node) {
+            const int depth = plan.depth[node];
+            const int row = depth ? 1 + (depth - 1) * 16 + ranks[node] : 0;
+            float values[16];
+            std::memcpy(values, ids + 7 * 16 + row * 16, sizeof(values));
+            const float peak = *std::max_element(values, values + 16);
+            float sum = 0;
+            for (float& v : values) { v = std::exp(v - peak); sum += v; }
+            if (!(sum > 0)) return;
+            for (int rank = 0; rank < 16; ++rank) {
+                const int token = ids[depth * 16 + rank];
+                if (token < 0 || token >= vocab_) return;
+                queue[count++] = { token, node, rank, plan.reach[node] * (values[rank] / sum) };
+            }
+            int best = 0;
+            for (int k = 1; k < count; ++k) {
+                if (queue[k].probability > queue[best].probability ||
+                    (queue[k].probability == queue[best].probability &&
+                     plan.depth[queue[k].parent] < plan.depth[queue[best].parent])) best = k;
+            }
+            const Edge next = queue[best];
+            queue[best] = queue[--count];
+            const int n = node + 1, p = next.parent;
+            plan.tok[n] = next.token;
+            plan.parent[n] = p;
+            plan.depth[n] = plan.depth[p] + 1;
+            plan.anc_mask[n] = plan.anc_mask[p] | (1u << p);
+            plan.reach[n] = next.probability;
+            ranks[n] = next.rank;
+        }
+        plan.T = 8;
+        return;
+    }
     const int kN = std::min<int>(strata::spec::TreePlan16::kMaxT, strata::kernels::kWindowMaxT);
     plan.T = kN;
     const volatile int32_t* pi = h_out_;
@@ -1903,7 +2090,70 @@ void Dflash2Drafter::init_ring_log() {
     }
 }
 
+void Dflash2Drafter::ctx_reset() {
+    if (ctx_cap_ <= 0) return;
+    if (ctx_used_ > 0 || !ctx_vocab_pend_.empty()) {
+        // The next request will reuse offset zero of the pinned staging slab.
+        if (ctx_used_ && cudaStreamSynchronize(cs_) != cudaSuccess) ctx_error_ = true;
+        for (uint8_t& v : in_vocab_)
+            if (v >= 2) v = 0;
+        ctx_used_ = 0;
+        ctx_vocab_pend_.clear();
+        ctx_needs_clear_ = true;
+    }
+}
+
+void Dflash2Drafter::ctx_note(int32_t tok) {
+    if (ctx_cap_ <= 0 || tok < 0 || tok >= vocab_) return;
+    if (in_vocab_[(size_t) tok] != 0) return;
+    if (ctx_used_ + (int64_t) ctx_vocab_pend_.size() >= ctx_cap_) return;
+    in_vocab_[(size_t) tok] = 2;
+    ctx_vocab_pend_.push_back(tok);
+}
+
+void Dflash2Drafter::ctx_update_request(const int32_t* ids, int64_t n, int64_t resume) {
+    if (ctx_cap_ <= 0) return;
+    if (resume == 0) ctx_reset();
+    if (!ids || n <= 0) return;
+    // Prioritize the most recent out-of-list tokens in the active conversation/codebase.
+    for (int64_t i = n; i-- > 0 && ctx_used_ + (int64_t) ctx_vocab_pend_.size() < ctx_cap_;) {
+        ctx_note(ids[i]);
+    }
+}
+
+bool Dflash2Drafter::ctx_flush(cudaStream_t cs, std::string& err) {
+    if (ctx_error_) { err = "dflash2: indexed vocabulary stream failed"; return false; }
+    if (!ctx_cap_) return true;
+    if (!head_indexed_ || !dvocab_ || !h_ctx_ids_) {
+        err = "dflash2: context rows require an indexed head";
+        return false;
+    }
+    if (ctx_needs_clear_) {
+        if (cudaMemsetAsync(dvocab_ + ctx_base_, 0xff, ctx_cap_ * sizeof(int32_t), cs) != cudaSuccess) {
+            err = "dflash2: context row reset failed";
+            return false;
+        }
+        ctx_needs_clear_ = false;
+    }
+    if (ctx_vocab_pend_.empty()) return true;
+    const int64_t n = (int64_t) ctx_vocab_pend_.size();
+    if (n > ctx_cap_ - ctx_used_) { err = "dflash2: context row overflow"; return false; }
+    // Each slot written once per request. Enqueue the map update on the graph's stream.
+    auto* host = h_ctx_ids_ + ctx_used_;
+    std::memcpy(host, ctx_vocab_pend_.data(), n * sizeof(int32_t));
+    if (cudaMemcpyAsync(dvocab_ + ctx_base_ + ctx_used_, host, n * sizeof(int32_t),
+                        cudaMemcpyHostToDevice, cs) != cudaSuccess) {
+        err = "dflash2: context ID upload failed";
+        return false;
+    }
+    for (int32_t id : ctx_vocab_pend_) in_vocab_[(size_t)id] = 3;
+    ctx_used_ += n;
+    ctx_vocab_pend_.clear();
+    return true;
+}
+
 void Dflash2Drafter::reset() {
+    ctx_reset();
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
     spec_ctx_cancel();
 #endif
@@ -2171,6 +2421,10 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
 
 bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold) {
     resume = std::max<int64_t>(0, std::min(resume, n));
+    if (ids && n > 0) ctx_update_request(ids, n, resume);
+    if (ctx_cap_ && timing_)
+        std::fprintf(stderr, "dflash2 dynamic prompt rows=%zu cap=%lld resume=%lld\n",
+                     ctx_vocab_pend_.size(), (long long)ctx_cap_, (long long)resume);
     if (cold) *cold = false;
     ++ring_stats.requests;
     last_rebuilt = last_missing = 0;
@@ -2260,6 +2514,9 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
 }
 
 void Dflash2Drafter::note_rows(const int32_t* toks, int64_t n, int64_t pos0) {
+    if (ctx_cap_ && toks != nullptr && n > 0) {
+        for (int64_t i = 0; i < n; ++i) ctx_note(toks[i]);
+    }
     if (pos0 < 0) return;
     if ((int64_t) cur_.hist.size() > pos0) { cur_.hist.resize((size_t) pos0); if (log_on_) cur_.truncate(pos0, N_); }
     if ((int64_t) cur_.hist.size() < pos0) return;   // a gap: the history stops being a prefix, so it stays where it is (the next begin_request starts over)
@@ -2585,6 +2842,8 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     for (int i = 1; i < 8; ++i) h_meta_[24 + i] = mask_token_;
     for (int i = 0; i < kDrafts; ++i) { ((volatile int32_t*) h_out_)[i] = -1; }
     std::atomic_thread_fence(std::memory_order_seq_cst);
+    ctx_note(anchor);
+    if (!ctx_flush(cs_, err)) return false;
     if (!wide && !spec_ctx_hit) log_stage(pos0, n_new);
     if (timing_) cudaEventRecord(ev_a_, cs_);
     if (sparse_kv_on_ && d_sparse_slots_ != nullptr && d_nlong_ != nullptr && ksparse_all_ != nullptr) {
@@ -2765,12 +3024,11 @@ bool Dflash2Drafter::joint_block(Dflash2Drafter** slots, std::string& err) {
             native_mmvq(head_type_, head_w_, xil_, logits_, N_, (int)n_dvocab_, 6, cs_);
             df2_topk(logits_, (int)n_dvocab_, dvocab_, 6, topscratch_, topval_, toptok_, cs_);
             const auto& pred = find("candidate_selector.predecessor_codebook");
-            const auto& succ = find("candidate_selector.successor_codebook");
             for (int index = 0; index < 3; ++index) {
                 auto& slot = *slots[index];
                 const int start = index * 2 * kDf2TopK;
-                df2_select(slot.hsel_, topval_ + start, toptok_ + start, reinterpret_cast<const uint16_t*>(blob_ + pred.off),
-                    reinterpret_cast<const uint16_t*>(blob_ + succ.off), rank_, 2, slot.d_meta_ + 16,
+                df2_select(slot.hsel_, topval_ + start, toptok_ + start, pred_book_,
+                    succ_book_, rank_, 2, slot.d_meta_ + 16,
                     slot.out_tok_, slot.out_prob_, cs_, pred.dtype == "q4_0", reinterpret_cast<float*>(slot.topscratch_));
             }
         } catch (const std::exception& exception) {
@@ -2800,10 +3058,9 @@ bool Dflash2Drafter::joint_block(Dflash2Drafter** slots, std::string& err) {
 
 void Dflash2Drafter::select_head(const float* logits, int count, cudaStream_t stream) {
     const auto& pred = find("candidate_selector.predecessor_codebook");
-    const auto& succ = find("candidate_selector.successor_codebook");
     kernels::df2_topk(logits, (int)n_dvocab_, dvocab_, count, topscratch_, topval_, toptok_, stream);
-    kernels::df2_select(hsel_, topval_, toptok_, reinterpret_cast<const uint16_t*>(blob_ + pred.off),
-        reinterpret_cast<const uint16_t*>(blob_ + succ.off), rank_, count, d_meta_ + 16,
+    kernels::df2_select(hsel_, topval_, toptok_, pred_book_,
+        succ_book_, rank_, count, d_meta_ + 16,
         out_tok_, out_prob_, stream, pred.dtype == "q4_0", reinterpret_cast<float*>(topscratch_));
     head_done_ = count;
 }
@@ -2987,7 +3244,10 @@ bool Dflash2Drafter::record_block_eagle(cudaStream_t cs, int n_prefix, std::stri
             cudaEventRecord(ev_hs_[1], cs2_);
         }
         static const bool il_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
-        if (il_on && native_mmvq_il_supported(head_type_, n_out_rows, (int) n_dvocab_)) {
+        if (head_indexed_) {
+            native_q8_1_interleave(xq_, xil_, N_, n_out_rows, cs);
+            native_mmvq_il_indexed(head_type_, head_w_, dvocab_, xq_, xil_, logits_, N_, (int)n_dvocab_, n_out_rows, cs);
+        } else if (il_on && native_mmvq_il_supported(head_type_, n_out_rows, (int) n_dvocab_)) {
             native_q8_1_interleave(xq_, xil_, N_, n_out_rows, cs);
             native_mmvq_il(head_type_, head_w_, xq_, xil_, logits_, N_, (int) n_dvocab_, n_out_rows, cs);
         } else
@@ -2996,10 +3256,9 @@ bool Dflash2Drafter::record_block_eagle(cudaStream_t cs, int n_prefix, std::stri
         if (hs_fork) cudaStreamWaitEvent(cs, ev_hs_[1], 0);
         else gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, n_out_rows, cs, xqp_, xdp_);
         const auto& pred_t = find("candidate_selector.predecessor_codebook");
-        const auto& succ_t = find("candidate_selector.successor_codebook");
         const bool cb_q4 = pred_t.dtype == "q4_0";
-        df2_select(hsel_, topval_, toptok_, reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
-                   reinterpret_cast<const uint16_t*>(blob_ + succ_t.off), rank_, n_out_rows, d_meta_ + 16,
+        df2_select(hsel_, topval_, toptok_, pred_book_,
+                   succ_book_, rank_, n_out_rows, d_meta_ + 16,
                    out_tok_, out_prob_, cs, cb_q4, reinterpret_cast<float*>(topscratch_));
     } catch (const std::exception& e) {
         err = e.what();
@@ -3142,13 +3401,16 @@ bool Dflash2Drafter::record_block_2branch(cudaStream_t cs, int n_prefix, bool us
         df2_gather_2br_rows(fn_, n_prefix, m, N_, fn_2br_, cs);
         native_quantize_q8_1(fn_2br_, xq_, N_, m2, cs);
         df2_quant_rows(fn_2br_, N_, m2, xqp_, xdp_, cs);
-        native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, m2, cs);
+        if (head_indexed_) {
+            if (m2 > kDrafts) { err = "dflash2: unsupported two-branch indexed width"; return false; }
+            native_q8_1_interleave(xq_, xil_, N_, m2, cs);
+            native_mmvq_il_indexed(head_type_, head_w_, dvocab_, xq_, xil_, logits_, N_, (int)n_dvocab_, m2, cs);
+        } else native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, m2, cs);
         df2_topk(logits_, (int) n_dvocab_, dvocab_, m, topscratch_, topval_, toptok_, cs);
         df2_topk(logits_ + (size_t) m * (size_t) n_dvocab_, (int) n_dvocab_, dvocab_, m, topscratch_,
                  topval_ + (size_t) m * 16u, toptok_ + (size_t) m * 16u, cs);
         gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, m2, cs, xqp_, xdp_);
         const auto& pred_t = find("candidate_selector.predecessor_codebook");
-        const auto& succ_t = find("candidate_selector.successor_codebook");
         const bool cb_q4 = pred_t.dtype == "q4_0";
         float* d_lzt0 = nullptr;
         float* d_lzt1 = nullptr;
@@ -3161,16 +3423,16 @@ bool Dflash2Drafter::record_block_2branch(cudaStream_t cs, int n_prefix, bool us
         }
         const int tree_budget = std::min<int>(16, std::min<int>(strata::spec::TreePlan16::kMaxT, strata::kernels::kWindowMaxT));
         df2_select_tree16(hsel_, topval_, toptok_,
-                          reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
-                          reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
+                          pred_book_,
+                          succ_book_,
                           rank_, m, tree_budget, d_meta_ + 16,
                           out_tok_ + 128, out_tok_ + 160, out_tok_ + 192,
                           reinterpret_cast<uint32_t*>(out_tok_ + 224),
                           reinterpret_cast<float*>(out_tok_ + 256),
                           cs, cb_q4, d_lzt0);
         df2_select_tree16(hsel_ + (size_t) m * (size_t) rank_, topval_ + (size_t) m * 16u, toptok_ + (size_t) m * 16u,
-                          reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
-                          reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
+                          pred_book_,
+                          succ_book_,
                           rank_, m, tree_budget, d_meta_ + 23,
                           out_tok_ + 512, out_tok_ + 544, out_tok_ + 576,
                           reinterpret_cast<uint32_t*>(out_tok_ + 608),
@@ -3636,10 +3898,9 @@ bool Dflash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
             df2_topk(bw->logits, (int) n_dvocab_, dvocab_, M_head, bw->topscratch, bw->topval, bw->toptok, cs);
             gemm({"candidate_selector.hidden_projection.weight"}, {bw->hsel}, M_head, cs, bw->xqp, bw->xdp);
             const auto& pred_t = find("candidate_selector.predecessor_codebook");
-            const auto& succ_t = find("candidate_selector.successor_codebook");
             const bool cb_q4 = pred_t.dtype == "q4_0";
-            const auto* pred_cb = reinterpret_cast<const uint16_t*>(blob_ + pred_t.off);
-            const auto* succ_cb = reinterpret_cast<const uint16_t*>(blob_ + succ_t.off);
+            const auto pred_cb = pred_book_;
+            const auto succ_cb = succ_book_;
             for (int i = 0; i < n_items; ++i) {
                 df2_select(bw->hsel + (size_t) i * (size_t) nd * (size_t) rank_,
                            bw->topval + (size_t) i * (size_t) nd * (size_t) kernels::kDf2TopK,

@@ -1,6 +1,7 @@
 // include/strata/kernels/tree_verify_kernels.hpp - Spec S2 UBTree + Bole/TreeWY CUDA kernels.
 #pragma once
 
+#include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/qsa.hpp"
@@ -20,7 +21,7 @@ void df2_logits_tail_sink(const float* logits, int n_vocab, const float* topval,
                           float* out_log_z_tail, void* stream, float* part_scratch = nullptr);
 
 void df2_select_tree(const float* hp, const float* unary, const int32_t* tok,
-                     const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
+                     Df2Book pred_cb, Df2Book succ_cb, int rank, int rows,
                      const int32_t* anchor_tok, int32_t* out_tok, int32_t* out_parent,
                      int32_t* out_depth, uint32_t* out_anc, float* out_reach,
                      int32_t* flat_tok, float* flat_prob, void* stream, bool cb_q4 = false,

@@ -11,6 +11,22 @@
 
 namespace strata::kernels {
 
+// A flat book is also the fallback for tokens outside the compact draft vocabulary.
+struct Df2Book {
+    const uint16_t* base;
+    const uint16_t* hot;
+    const int32_t* index;
+
+    Df2Book(const uint16_t* p = nullptr) : base(p), hot(nullptr), index(nullptr) {}
+};
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__device__ __forceinline__ const uint16_t* selector_row(Df2Book book, int token, int rank) {
+    const int i = book.index ? book.index[token] : -1;
+    return i >= 0 ? book.hot + (size_t) i * rank : book.base + (size_t) token * rank;
+}
+#endif
+
 constexpr int kDf2Rows = 8;            ///< block rows (the anchor + 7 masks) and the most context rows one update takes
 constexpr int kDf2Kv = 8;              ///< Flash-Next K/V heads
 constexpr int kDf2Gqa = 4;             ///< Flash-Next query heads per K/V head
@@ -155,9 +171,9 @@ bool df2_head_i8_mma_topk(const int8_t* w_i8, const float* w_sc, const int32_t* 
 /// out_tok[i] and out_prob[i] (the softmax probability of the pick among the 16).  `prev0` is read from *anchor_tok on the device.
 /// `cb_q4`: the codebooks are ggml Q4_0 rows in block order (rank / 32 blocks of 18 bytes a row: fp16 d, 16 bytes, value i in the low nibble of byte i,
 /// value i + 16 in the high nibble; NOT tiled like the matrices), dequantized to fp32 ((q - 8) * d) before the same dot; default: bf16 rows.
-void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
+void df2_select(const float* hp, const float* unary, const int32_t* tok, Df2Book pred_cb, Df2Book succ_cb, int rank, int rows,
                 const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4 = false);
-void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
+void df2_select(const float* hp, const float* unary, const int32_t* tok, Df2Book pred_cb, Df2Book succ_cb, int rank, int rows,
                 const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4, float* pair_scratch);
 
 /// The verify window's tap: out[r][d] = mean over the hc streams c of (R[r][c][d] + bo[r][d] * 2 * sigmoid(inject[r][c] / hc)) - the layer output with
@@ -213,7 +229,7 @@ void df2_iota_pos_strided(int32_t* pos, int32_t* slot_ids, int32_t pos0, int str
 /// R9700 Tree16 Bayes-optimal DFlash2 tree selector (T <= 16, rows in [1, 14]).
 /// Provably maximizes E[C] = 1 + sum_{u=1..N-1} reach(u) over 1-block (wide) or 2-block chained (deep+forked) DFlash2 candidates.
 void df2_select_tree16(const float* hp, const float* unary, const int32_t* tok,
-                       const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows, int max_nodes,
+                       Df2Book pred_cb, Df2Book succ_cb, int rank, int rows, int max_nodes,
                        const int32_t* anchor_tok, int32_t* out_tok, int32_t* out_parent,
                        int32_t* out_depth, uint32_t* out_anc, float* out_reach,
                        void* stream, bool q4_cb = false, const float* log_z_tail = nullptr);
